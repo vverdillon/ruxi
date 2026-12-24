@@ -1,6 +1,9 @@
 //! Sequence-level operations of the engine: running batches, rollback, checkpoints, cache maintenance.
 use super::*;
 
+/// Growth of a new use's weight per round: an expert's past uses lose half their value in 13 rounds.
+const DECAY: f32 = 1.053;
+
 impl Engine {
     // ------------------------------------------------------------ arena
     fn assign(&mut self, slot: usize, id: Option<u16>) {
@@ -18,6 +21,7 @@ impl Engine {
     fn fence(&self) { let e = self.up[0]; self.gpu.record(e, self.gpu.copy); self.gpu.wait_on(self.gpu.main, e) }
     /// Loads the best absent experts into the empty slots.
     pub(super) fn fill_cache(&mut self) {
+        self.settle();
         let free: Vec<usize> = self.live().filter(|&s| self.slots[s].is_none()).collect();
         if free.is_empty() { return }
         let mut c: Vec<u16> = (0..self.slot_of.len() as u16).filter(|&i| self.slot_of[i as usize] == NONE).collect();
@@ -26,31 +30,51 @@ impl Engine {
         for (s, id) in free.into_iter().zip(c) { self.assign(s, Some(id)) }
         self.fence();
     }
-    /// Swaps experts the CPU just had to run for less used ones.
+    /// Exchanges experts the CPU just had to run for less used ones. Routing is strongly correlated from one round to the
+    /// next, so scores decay fast. The uploads run in the background: an expert counts as cached once it has arrived.
     fn promote(&mut self) {
-        self.gain *= 1.004; // same as decaying every score
+        self.gain *= DECAY; // same as decaying every score
         if self.gain > 1e12 { for s in &mut self.score { *s /= self.gain } self.gain = 1.0 }
         let mut m = std::mem::take(&mut self.missed);
-        if m.is_empty() || self.cfg.swap == 0 { return }
+        self.land();
+        let room = self.cfg.swap.min(MAX_SWAP).saturating_sub(self.inflight.len());
+        if m.is_empty() || room == 0 { return }
         m.sort_unstable();
         m.dedup();
+        m.retain(|&i| self.slot_of[i as usize] == NONE && !self.inflight.iter().any(|x| x.0 == i));
         m.sort_by(|&a, &b| self.score[b as usize].total_cmp(&self.score[a as usize]));
-        m.truncate(self.cfg.swap);
+        m.truncate(room);
+        // experts in flight are the best of the previous round: their slots are not candidates
+        let mut busy = vec![false; self.slots.len()];
+        for x in &self.inflight { busy[x.1 as usize] = true }
         let sc = |s: usize| self.slots[s].map_or(-1.0, |i| self.score[i as usize]);
-        let mut worst: Vec<(f32, usize)> = self.live().map(|s| (sc(s), s)).collect();
+        let mut worst: Vec<(f32, usize)> = self.live().filter(|&s| !busy[s]).map(|s| (sc(s), s)).collect();
         let k = m.len().min(worst.len());
         if k == 0 { return }
         worst.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
         worst.truncate(k);
         worst.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut any = false;
         for (id, (v, slot)) in m.into_iter().zip(worst) {
-            if self.score[id as usize] <= v * 1.15 + self.gain { break }
+            if self.score[id as usize] <= v { break }
+            // the GPU is done with the last batch, and the draft layer does not read the arena's experts
             self.assign(slot, Some(id));
-            any = true;
+            self.slot_of[id as usize] = NONE;
+            let e = self.sent.pop().unwrap();
+            self.gpu.record(e, self.gpu.copy);
+            self.inflight.push_back((id, slot as u32, e));
         }
-        if any { self.fence() }
     }
+    /// Puts the uploads that have finished into service.
+    pub(super) fn land(&mut self) {
+        while let Some(&(id, slot, e)) = self.inflight.front() {
+            if !self.gpu.done(e) { return }
+            self.slot_of[id as usize] = slot;
+            self.sent.push(e);
+            self.inflight.pop_front();
+        }
+    }
+    /// Waits for all of them. Needed before slots change hands for another reason.
+    fn settle(&mut self) { if !self.inflight.is_empty() { self.gpu.sync(self.gpu.copy); self.land() } }
     pub fn save_scores(&self, p: &Path) {
         let b: Vec<u8> = self.score.iter().flat_map(|s| (s / self.gain).to_le_bytes()).collect();
         let tmp = p.with_extension("tmp");
@@ -60,12 +84,14 @@ impl Engine {
         let Ok(b) = std::fs::read(p) else { return };
         if b.len() != self.score.len() * 4 { return }
         for (s, c) in self.score.iter_mut().zip(b.chunks_exact(4)) { *s = f32::from_le_bytes(c.try_into().unwrap()).clamp(0.0, 1e6) }
+        self.settle();
         for s in self.live() { if let Some(o) = self.slots[s].take() { self.slot_of[o as usize] = NONE } }
         self.gpu.sync(self.gpu.copy);
         self.fill_cache();
     }
     /// Gives the first slots to scratch of `bytes`. The GPU must be idle.
     pub fn borrow_arena(&mut self, bytes: usize) -> Ptr {
+        self.settle();
         let n = bytes.div_ceil(EXPERT);
         assert!(n <= self.slots.len() - self.kv_chunks * CHUNK_SLOTS, "arena exhausted");
         for s in self.borrowed..n { self.assign(s, None) }
@@ -81,6 +107,8 @@ impl Engine {
         self.fill_cache();
     }
     fn grow_kv(&mut self, cells: usize) {
+        if self.kv_chunks * CHUNK >= cells { return }
+        self.settle();
         while self.kv_chunks * CHUNK < cells {
             let top = self.slots.len() - self.kv_chunks * CHUNK_SLOTS;
             assert!(top - CHUNK_SLOTS >= self.borrowed, "no VRAM left for the KV cache");
@@ -162,9 +190,9 @@ impl Engine {
         self.embed(toks, self.h_emb.as_ptr() as *mut f32);
         for (i, x) in toks.iter().enumerate() { self.h_pos[i * 3..i * 3 + 3].copy_from_slice(&x.pos) }
         self.prefetch(toks);
+        self.send(s.emb, &self.h_emb[..t * D]);
+        self.send(s.pos, &self.h_pos[..t * 3]);
         let g = &self.gpu;
-        g.upload(g.main, s.emb, &self.h_emb[..t * D]);
-        g.upload(g.main, s.pos, &self.h_pos[..t * 3]);
         g.run("hc_init", (t, 1), 256, args![s.emb, s.res]);
         let inj = s.mid + 256 * F;
         let (mut add, mut cpu) = (0u64, false);
@@ -177,7 +205,7 @@ impl Engine {
                 self.combine(&s, t, add, cpu, inj, 0);
                 add = 0;
                 let (g, p) = (&self.gpu, &self.ple);
-                g.upload(g.main, s.emb, &self.h_emb[self.cfg.batch * D..][..t * D]);
+                self.send(s.emb, &self.h_emb[self.cfg.batch * D..][..t * D]);
                 self.mm(&s, &p.kv, s.emb, D, s.proj, 10240, t, 1.0, 0);
                 let old = p.hist[self.tog] + (self.rep * HC) as u64 * F;
                 g.run("ple_gate", (t * 4, 1), 256, args![s.proj, s.res, p.nk, p.nq, p.nc, s.proj2, s.gate]);
@@ -212,7 +240,7 @@ impl Engine {
     /// Adds the block output to the residual, then normalises it for the next mixer (gamma = 0: not needed).
     fn combine(&self, s: &Scratch, t: usize, add: Ptr, cpu: bool, inj: Ptr, gamma: Ptr) {
         let g = &self.gpu;
-        let host = if cpu { g.upload(g.main, s.out2, &self.h_out[..t * D]); s.out2 } else { 0 };
+        let host = if cpu { self.send(s.out2, &self.h_out[..t * D]); s.out2 } else { 0 };
         g.run("hc_norm", (t * 4, 1), 256, args![s.res, add, host, inj, 260, gamma, s.xn, (gamma != 0) as i32]);
     }
     /// Draft layer on tokens that start at cell c0. `hs` holds the trunk residuals: token i is paired with the residual
@@ -236,7 +264,8 @@ impl Engine {
         g.run("hc_norm", (4, 1), 256, args![res, s.out, 0u64, inj, 260, m.head.norm, s.xn, 1]);
         self.hc_mix(s, &m.head, s.xn, 1);
         self.mm(s, &m.out, s.mixed, D, self.logits, VOCAB, 1, 1.0, 0);
-        g.download(g.main, &mut self.h_logits[..VOCAB], self.logits);
+        g.download(g.main, &mut self.h_draft[..DRAFT_IDS], self.logits);
+        g.download(g.main, &mut self.h_draft[DRAFT_TAIL..], self.logits + DRAFT_IDS as u64 * F);
         g.sync(g.main);
     }
     /// After a prompt batch: fills the draft layer's cache and keeps the last residual.
@@ -266,9 +295,8 @@ impl Engine {
             let t = toks.len();
             self.embed(&toks, self.h_emb.as_ptr() as *mut f32);
             for (i, x) in toks.iter().enumerate() { self.h_pos[i * 3..i * 3 + 3].copy_from_slice(&x.pos) }
-            let g = &self.gpu;
-            g.upload(g.main, s.emb, &self.h_emb[..t * D]);
-            g.upload(g.main, s.pos, &self.h_pos[..t * 3]);
+            self.send(s.emb, &self.h_emb[..t * D]);
+            self.send(s.pos, &self.h_pos[..t * 3]);
             if first {
                 self.draft_layer(&s, t, c0, self.hprev, s.res, true);
                 // residual of the last accepted token: the start of the next round
@@ -280,7 +308,7 @@ impl Engine {
                 self.draft_layer(&s, 1, c0, s.res, s.res, true);
             }
             first = false;
-            let Some(id) = pick(&mut self.h_logits[..VOCAB]) else { break };
+            let Some(id) = pick(&mut self.h_draft[..]) else { break };
             out.push(id);
             c0 += t;
             pos += 1;
@@ -302,6 +330,7 @@ impl Engine {
 
     /// Runs prompt tokens in large batches. `stop` is polled between batches. Logits of the last token on success.
     pub fn prompt(&mut self, toks: &[Tok], marks: &[usize], stop: &dyn Fn() -> bool) -> Result<bool> {
+        self.settle();
         self.prefetch(toks);
         let base = self.keys.len();
         let mut i = 0;

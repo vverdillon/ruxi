@@ -18,6 +18,14 @@ pub const SMALL: usize = 8;
 /// Above this many rows cuBLAS on dequantised weights beats the direct kernels.
 const GEMM_MIN: usize = 48;
 const GROUP: usize = 16; // experts per cuBLAS group
+/// Up to this many tokens, an expert of a prompt batch runs on its quantised weights: dequantising costs more.
+const FEW: usize = 8;
+/// Expert uploads that may be in flight between two rounds.
+pub const MAX_SWAP: usize = 128;
+/// The draft head only covers the first (most frequent) token ids and the special ones: 60% less to read and to store.
+/// Other tokens are never drafted, the full model still produces them.
+const DRAFT_IDS: usize = 98_304;
+const DRAFT_TAIL: usize = 248_032;
 const STAGES: usize = 6; // upload groups in flight
 const EOS_PLE: u64 = 248_044;
 pub const IMAGE_TOKEN: u32 = 248_056;
@@ -78,12 +86,12 @@ pub struct Engine {
     small: Scratch, big: Scratch, logits: Ptr, hprev: Ptr,
     // arena
     arena: Ptr, slots: Vec<Option<u16>>, slot_of: Vec<u32>, borrowed: usize, kv_chunks: usize, kv_tab: Ptr,
-    score: Vec<f32>, gain: f32, missed: Vec<u16>,
+    score: Vec<f32>, gain: f32, missed: Vec<u16>, inflight: VecDeque<(u16, u32, Event)>, sent: Vec<Event>,
     // sequence
     pub keys: Vec<u64>, pub next_pos: i32, tog: usize, rep: usize, last_t: usize,
     pub points: Vec<Checkpoint>, parked: VecDeque<Parked>,
     // host side of the transfers
-    h_emb: Pinned<f32>, h_x: Pinned<f32>, h_route: Pinned<f32>, h_out: Pinned<f32>, h_pos: Pinned<i32>, h_rows: Pinned<u32>, h_tab: Pinned<u64>, pub h_logits: Pinned<f32>,
+    h_emb: Pinned<f32>, h_x: Pinned<f32>, h_route: Pinned<f32>, h_out: Pinned<f32>, h_pos: Pinned<i32>, h_rows: Pinned<u32>, h_tab: Pinned<u64>, pub h_logits: Pinned<f32>, h_draft: Pinned<f32>,
     ev: Event, up: Vec<Event>, used: Vec<Event>,
 }
 // Owned by one thread; pool workers only touch host tables and disjoint output rows.
@@ -229,7 +237,14 @@ impl Engine {
                 for (e, v) in all.iter().enumerate() { gpu.upload(gpu.main, mexp + (e * EXPERT + m * MAT) as u64, v) }
                 gpu.sync(gpu.main);
             }
-            let mtp = Mtp { layer: mlayer, eh: ld.mat(mtp, &[n("eh_proj")])?, en: ld.vec(mtp, &n("enorm"))?, hn: ld.vec(mtp, &n("hnorm"))?, head: ld.hc(mtp, n("hc_head_norm"), n("hc_head_down"), n("hc_head_up"))?, out: ld.mat(mtp, &["output.weight".into()])?, experts: mexp, res: ld.alloc(SMALL * HC * 4) };
+            let t = mtp.t("output.weight")?;
+            ensure!(t.ty == gguf::Q4_0 && t.dims[..2] == [D, VOCAB], "unexpected draft head");
+            let (b, row) = (t.read()?, D / 32 * 18);
+            let (mut d, mut s) = (vec![], vec![]);
+            split(t.ty, &b[..DRAFT_IDS * row], &mut d, &mut s)?;
+            split(t.ty, &b[DRAFT_TAIL * row..], &mut d, &mut s)?;
+            let draft_out = Mat { d: ld.put(&d), s: ld.put(&s), kind: Kind::Q4, nin: D, nout: DRAFT_IDS + VOCAB - DRAFT_TAIL };
+            let mtp = Mtp { layer: mlayer, eh: ld.mat(mtp, &[n("eh_proj")])?, en: ld.vec(mtp, &n("enorm"))?, hn: ld.vec(mtp, &n("hnorm"))?, head: ld.hc(mtp, n("hc_head_norm"), n("hc_head_down"), n("hc_head_up"))?, out: draft_out, experts: mexp, res: ld.alloc(SMALL * HC * 4) };
             let small = Scratch::new(0, SMALL).end as usize;
             let small = Scratch::new(ld.alloc(small), SMALL);
             let (logits, hprev, kv_tab) = (ld.alloc(SMALL * VOCAB * 4), ld.zeros(HC), ld.zeros(2 * (ctx / CHUNK + 1)));
@@ -256,14 +271,20 @@ impl Engine {
             pool: Pool::new(cfg.threads), moe: Moe::default(), stats: Stats::default(), layers, ple, head, out, mtp, experts,
             embd: g.t("token_embd.weight")?.map(true)?, ple_map, ple_mul: g.us("qwen4exp.ple.layer_multipliers")?, ple_off: g.us("qwen4exp.ple.head_offsets")?, ple_mod: g.us("qwen4exp.ple.head_vocab_sizes")?,
             small, big: Scratch::default(), logits, hprev, arena, slots: vec![None; n], slot_of: vec![NONE; LAYERS * 256], borrowed: 0, kv_chunks: 0, kv_tab,
-            score: vec![0.0; LAYERS * 256], gain: 1.0, missed: vec![],
+            score: vec![0.0; LAYERS * 256], gain: 1.0, missed: vec![], inflight: VecDeque::new(), sent: (0..MAX_SWAP).map(|_| gpu.event()).collect(),
             keys: vec![], next_pos: 0, tog: 0, rep: 0, last_t: 0, points: vec![], parked: VecDeque::new(),
-            h_emb: gpu.pinned(b * D * 2), h_x: gpu.pinned(b * D), h_route: gpu.pinned(b * 257), h_out: gpu.pinned(b * D), h_pos: gpu.pinned(b * 3), h_rows: gpu.pinned(b * 32 + 8192), h_tab: gpu.pinned(ctx / CHUNK + 1), h_logits: gpu.pinned(SMALL * VOCAB),
+            h_emb: gpu.pinned(b * D * 2), h_x: gpu.pinned(b * D), h_route: gpu.pinned(b * 257), h_out: gpu.pinned(b * D), h_pos: gpu.pinned(b * 3), h_rows: gpu.pinned(b * 32 + 8192), h_tab: gpu.pinned(ctx / CHUNK + 1), h_logits: gpu.pinned(SMALL * VOCAB), h_draft: { let mut p = gpu.pinned(VOCAB); p.fill(f32::NEG_INFINITY); p },
             ev, up: (0..STAGES).map(|_| gpu.event()).collect(), used: (0..STAGES).map(|_| gpu.event()).collect(), gpu, cfg,
         };
         e.fill_cache();
         eprintln!("loaded in {:.1} s ({:.1} s of reads), {n} expert slots in VRAM ({:.0}% of the model's experts)", t0.elapsed().as_secs_f32(), t1.as_secs_f32(), n as f32 / 102.4);
         Ok(e)
+    }
+
+    /// Small host buffer to the device, on the main stream. `s` must be pinned.
+    fn send<T>(&self, d: Ptr, s: &[T]) {
+        let n = size_of_val(s) / 4;
+        if n > SMALL * D { self.gpu.upload(self.gpu.main, d, s) } else { self.gpu.run("pull", (n.div_ceil(256), 1), 256, args![s.as_ptr() as Ptr, d, n]) }
     }
 
     // ------------------------------------------------------------ matrix products
@@ -272,9 +293,16 @@ impl Engine {
     fn mm(&self, s: &Scratch, w: &Mat, x: Ptr, ldx: usize, y: Ptr, ldy: usize, t: usize, mul: f32, ns: usize) {
         if t <= GEMM_MIN {
             let k = match w.kind { Kind::Q8 => ["mm_q8_1", "mm_q8_2", "mm_q8_3", "mm_q8_4"], Kind::Q4 => ["mm_q4_1", "mm_q4_2", "mm_q4_3", "mm_q4_4"], Kind::Bf => ["mm_bf_1", "mm_bf_2", "mm_bf_3", "mm_bf_4"], Kind::F32 => ["mm_f32_1", "mm_f32_2", "mm_f32_3", "mm_f32_4"] };
+            let wide = match w.kind { Kind::Q8 => ["wide_q8_1", "wide_q8_2", "wide_q8_3", "wide_q8_4"], _ => ["wide_bf_1", "wide_bf_2", "wide_bf_3", "wide_bf_4"] };
+            let is_wide = w.nin == HC && w.nout == 260 && matches!(w.kind, Kind::Q8 | Kind::Bf);
             let mut i = 0;
             while i < t {
                 let g = (t - i).min(4);
+                if is_wide {
+                    self.gpu.run(wide[g - 1], (w.nout, 1), 256, args![w.d, w.s, x + (i * ldx) as u64 * F, y + (i * ldy) as u64 * F, w.nin, ldx, ldy, mul, ns]);
+                    i += g;
+                    continue;
+                }
                 self.gpu.run(k[g - 1], (w.nout.div_ceil(8), 1), 256, args![w.d, w.s, x + (i * ldx) as u64 * F, y + (i * ldy) as u64 * F, w.nin, w.nout, ldx, ldy, mul, ns]);
                 i += g;
             }
@@ -381,6 +409,7 @@ impl Engine {
             self.pool.run(t.div_ceil(32), &|c| for i in c * 32..(c * 32 + 32).min(t) { pick(i, unsafe { &mut *(p as *mut [(u8, f32); 8]).add(i) }) });
         }
         self.moe.clear();
+        self.land();
         if t <= SMALL { self.moe_small(s, l, &top) } else { self.moe_large(s, l, &top) }
     }
     fn moe_small(&mut self, s: &Scratch, l: usize, top: &[[(u8, f32); 8]]) -> bool {
@@ -404,7 +433,7 @@ impl Engine {
         if n > 0 {
             self.h_rows[256..][..off.len()].copy_from_slice(&off);
             let d = s.rows;
-            g.upload(g.main, d, &self.h_rows[..256 + 16]);
+            self.send(d, &self.h_rows[..256 + 16]);
             g.run(if draft { "moe_gu_0" } else { "moe_gu_k" }, (64, n), 256, args![d, s.mixed, s.xn]);
             g.run(if draft { "moe_down_0" } else { "moe_down_k" }, (256, t), 256, args![d, d + 1024, s.xn, s.out]);
         }
@@ -459,6 +488,20 @@ impl Engine {
         let cap = s.t * 4;
         let mut row = 0usize; // rows of this layer already placed in h_rows
         let mut stage = 0;
+        let (few, hits): (Vec<usize>, Vec<usize>) = hits.into_iter().partition(|&e| lists[e].len() <= FEW);
+        for part in few.chunks((cap / FEW).max(1)) {
+            let (base, mut n) = (row, 0);
+            for &e in part { for &(tok, p) in &lists[e] {
+                let w = self.arena + (self.slot_of[l * 256 + e] as usize * EXPERT) as u64;
+                self.h_rows[base + 4 * n..base + 4 * n + 4].copy_from_slice(&[w as u32, (w >> 32) as u32, tok, p.to_bits()]);
+                n += 1;
+            } }
+            row = base + 4 * n;
+            g.upload(g.main, s.rows, &self.h_rows[base..row]);
+            g.run("moe_gu_k", (64, n), 256, args![s.rows, s.mixed, s.xn]);
+            g.run("moe_row_k", (256, n), 256, args![s.rows, s.xn, s.gate]);
+            g.run("moe_scatter_j", (n, 1), 256, args![s.gate, s.rows, s.out]);
+        }
         for (list, up) in [(&hits, false), (&ups, true)] {
             let mut i = 0;
             while i < list.len() {

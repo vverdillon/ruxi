@@ -79,11 +79,13 @@ pub fn generate(e: &mut Engine, toks: &[Tok], marks: &[usize], sp: &Sampling, dr
         let mut qs: Vec<Vec<(u32, f32)>> = vec![];
         let next = tok(e, 0, x);
         let want = dr.max.min(max_new - rep.new);
+        let mut sure = 1.0; // chance that everything drafted so far is accepted
         let d = e.draft(&kept, next.clone(), want, &mut |l| {
             // greedy requests still need a confidence: judge it at temperature 1
             let conf = if sp.temp <= 0.0 { Sampling::default().dist(l, &HashMap::new())[0].1 } else { 1.0 };
             let q = sp.dist(l, &seen);
-            if conf * q[0].1 < dr.min_p { return None }
+            sure *= conf * q[0].1;
+            if sure < dr.min_p { return None }
             let t = draw(&q, &mut rng);
             qs.push(q);
             Some(t)

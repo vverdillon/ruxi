@@ -60,6 +60,23 @@ template <class W, int G> DEV void mm_body(const void* d, const void* s, const f
     K name##_4(const void* d, const void* s, const float* x, float* y, int nin, int nout, int ldx, int ldy, float mul, int ns) { mm_body<W, 4>(d, s, x, y, nin, nout, ldx, ldy, mul, ns); }
 MM(mm_q8, Q8) MM(mm_q4, Q4) MM(mm_bf, B16) MM(mm_f32, F32)
 
+// Few long rows (8192 -> 260): one warp per row would leave most of the GPU idle, so 8 warps share each row.
+template <class W, int G> DEV void wide_body(const void* d, const void* s, const float* x, float* y, int nin, int ldx, int ldy, float mul, int nsilu) {
+    __shared__ float part[G][8];
+    int row = blockIdx.x, wp = threadIdx.x / 32, lane = threadIdx.x % 32, n = nin / 8;
+    float a[G]; for (int g = 0; g < G; g++) a[g] = 0;
+    for (int j = wp * n + lane * 4; j < (wp + 1) * n; j += 128) {
+        float4 w = W::get(d, s, nin, row, j);
+        for (int g = 0; g < G; g++) { float4 v = *(const float4*)(x + g * ldx + j); a[g] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
+    }
+    for (int g = 0; g < G; g++) { float v = wsum(a[g]); if (lane == 0) part[g][wp] = v; }
+    __syncthreads();
+    if (threadIdx.x < G) { int g = threadIdx.x; float v = 0; for (int i = 0; i < 8; i++) v += part[g][i]; v *= mul; y[g * ldy + row] = row < nsilu ? silu(v) : v; }
+}
+#define WIDE(name, W, G) K name##_##G(const void* d, const void* s, const float* x, float* y, int nin, int ldx, int ldy, float mul, int ns) { wide_body<W, G>(d, s, x, y, nin, ldx, ldy, mul, ns); }
+WIDE(wide_q8, Q8, 1) WIDE(wide_q8, Q8, 2) WIDE(wide_q8, Q8, 3) WIDE(wide_q8, Q8, 4)
+WIDE(wide_bf, B16, 1) WIDE(wide_bf, B16, 2) WIDE(wide_bf, B16, 3) WIDE(wide_bf, B16, 4)
+
 // ---------------------------------------------------------------- helpers for the cuBLAS (large batch) path
 K to_f16(const float* x, __half* y, u64 n) { for (u64 i = blockIdx.x * 256ull + threadIdx.x; i < n; i += (u64)gridDim.x * 256) y[i] = __float2half(x[i]); }
 K dq_q8(const int8_t* d, const __half* s, __half* y, u64 n) { for (u64 i = blockIdx.x * 256ull + threadIdx.x; i < n; i += (u64)gridDim.x * 256) y[i] = __float2half(d[i] * __half2float(s[i / 32])); }
@@ -139,7 +156,8 @@ K hist_keep(const float* old, const float* cur, int stride, int nh, int start, f
     int i = blockIdx.x, r = i - nh + start;
     for (int c = threadIdx.x; c < 8192; c += 256) dst[i * 8192 + c] = r < 0 ? old[(r + nh) * 8192 + c] : cur[(size_t)r * stride + c];
 }
-K copy_rows(const float* src, float* dst, int n) { for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) dst[i] = src[i]; }
+// Reads pinned host memory directly: small inputs must not queue behind expert uploads in the copy engine.
+K pull(const float* src, float* dst, int n) { for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) dst[i] = src[i]; }
 
 // ---------------------------------------------------------------- gated delta net (linear attention)
 // old: the 3 raw projection rows before token 0. Writes q, k (unit norm per head) and v.
@@ -351,7 +369,7 @@ K qsa_out(const float* lg, const int* sel, const u64* tab, int layer, int cell0,
     __syncthreads();
     float a[8]; for (int i = 0; i < 8; i++) a[i] = 0;
     for (int i = wp; i < NSLOT; i += 8) {
-        float w = p[i]; if (w == 0) continue;
+        float w = p[i]; if (w < 1e-6f) continue; // relative to the largest: below the error of the int8 cache
         int cell = cell_of(sl, c, i); if (cell < 0) continue;
         int2 v = ((const int2*)kv_d(tab, layer, 1, h / 8, cell))[lane]; w *= __half2float(kv_s(tab, layer, 1, h / 8, cell)[lane / 4]);
         a[0] += w * (int8_t)v.x; a[1] += w * (int8_t)(v.x >> 8); a[2] += w * (int8_t)(v.x >> 16); a[3] += w * (v.x >> 24);
@@ -419,6 +437,15 @@ K moe_dq(const u64* src, __half* dst) { // block per (expert, superblock run): 1
 }
 K moe_gather(const float* x, const int* tok, __half* o) { size_t r = blockIdx.x; for (int i = threadIdx.x; i < 2048; i += 256) o[r * 2048 + i] = __float2half(x[(size_t)tok[r] * 2048 + i]); }
 K moe_glu(const float* gu, __half* h) { size_t r = blockIdx.x; for (int i = threadIdx.x; i < 512; i += 256) h[r * 512 + i] = __float2half(silu(gu[r * 1024 + i]) * gu[r * 1024 + 512 + i]); }
+// one row of 2048 per job, not summed by token
+template <class W> DEV void row_body(const Job* jobs, const float* h, float* y, size_t msz) {
+    size_t n = blockIdx.y; int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; float q = 0;
+    const char* m = (const char*)jobs[n].w + 2 * msz;
+    for (int c = lane * 4; c < 512; c += 128) { float4 v = *(const float4*)(h + n * 512 + c), w = W::get(m, 512, r, c); q += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
+    q = wsum(q); if (lane == 0) y[n * 2048 + r] = q;
+}
+K moe_row_k(const Job* j, const float* h, float* y) { row_body<Q4K>(j, h, y, 589824); }
+K moe_scatter_j(const float* y, const Job* j, float* out) { size_t r = blockIdx.x; Job b = j[r]; for (int i = threadIdx.x; i < 2048; i += 256) atomicAdd(out + (size_t)b.tok * 2048 + i, y[r * 2048 + i] * b.p); }
 K moe_scatter(const float* y, const int* tok, const float* p, float* out) { size_t r = blockIdx.x; for (int i = threadIdx.x; i < 2048; i += 256) atomicAdd(out + (size_t)tok[r] * 2048 + i, y[r * 2048 + i] * p[r]); }
 
 // ---------------------------------------------------------------- MTP input and logits
