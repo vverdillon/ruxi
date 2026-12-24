@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> i32;
     fn cuMemAlloc_v2(p: *mut Ptr, n: usize) -> i32;
     fn cuMemHostAlloc(p: *mut H, n: usize, f: u32) -> i32;
+    fn cuMemFreeHost(p: *mut c_void) -> i32;
     fn cuMemHostRegister_v2(p: H, n: usize, f: u32) -> i32;
     fn cuMemcpyHtoDAsync_v2(d: Ptr, s: *const c_void, n: usize, st: H) -> i32;
     fn cuMemcpyDtoHAsync_v2(d: *mut c_void, s: Ptr, n: usize, st: H) -> i32;
@@ -70,6 +71,8 @@ pub struct Gpu { ctx: H, module: H, blas: H, pub main: Stream, pub copy: Stream,
 pub struct Pinned<T> { p: *mut T, n: usize }
 unsafe impl<T> Send for Pinned<T> {}
 unsafe impl<T> Sync for Pinned<T> {}
+/// Page-locked memory cannot be swapped, so a leak here starves the whole system. Callers sync before dropping a buffer in use.
+impl<T> Drop for Pinned<T> { fn drop(&mut self) { let e = unsafe { cuMemFreeHost(self.p as _) }; if e != 0 { eprintln!("warning: could not free pinned memory (CUDA error {e})") } } }
 impl<T> std::ops::Deref for Pinned<T> { type Target = [T]; fn deref(&self) -> &[T] { unsafe { std::slice::from_raw_parts(self.p, self.n) } } }
 impl<T> std::ops::DerefMut for Pinned<T> { fn deref_mut(&mut self) -> &mut [T] { unsafe { std::slice::from_raw_parts_mut(self.p, self.n) } } }
 
