@@ -47,7 +47,7 @@ pub fn bench(o: Opts) -> Result<()> {
             e.stats = Default::default();
             let (s, n, r, a) = run(&mut e, Draft { max: v[0] as usize, min_p: v[1] }, 250)?;
             let st = e.stats;
-            println!("{c:12} {:5.1} tok/s | {:.1} ms/round, {:.2} accepted/round | cpu {:.1} ms, wait {:.1} ms | hit rate {:.0}%", n as f64 / s, s * 1e3 / r as f64, a as f64 / r as f64, st.t_cpu * 1e3 / r as f64, st.t_wait * 1e3 / r as f64, 100.0 * st.hit as f64 / (st.hit + st.cpu) as f64);
+            println!("{c:12} {:5.1} tok/s | {:.1} ms/round, {:.2} accepted/round | cpu {:.1} ms, wait {:.1} ms, ple {:.1} ms | hit rate {:.0}%", n as f64 / s, s * 1e3 / r as f64, a as f64 / r as f64, st.t_cpu * 1e3 / r as f64, st.t_wait * 1e3 / r as f64, st.t_ple * 1e3 / r as f64, 100.0 * st.hit as f64 / (st.hit + st.cpu) as f64);
         }
         return Ok(());
     }

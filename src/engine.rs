@@ -86,7 +86,7 @@ pub struct Engine {
     small: Scratch, big: Scratch, logits: Ptr, hprev: Ptr,
     // arena
     arena: Ptr, slots: Vec<Option<u16>>, slot_of: Vec<u32>, borrowed: usize, kv_chunks: usize, kv_tab: Ptr,
-    score: Vec<f32>, gain: f32, missed: Vec<u16>, inflight: VecDeque<(u16, u32, Event)>, sent: Vec<Event>,
+    cpu_cost: f64, score: Vec<f32>, gain: f32, missed: Vec<u16>, inflight: VecDeque<(u16, u32, Event)>, sent: Vec<Event>,
     // sequence
     pub keys: Vec<u64>, pub next_pos: i32, tog: usize, rep: usize, last_t: usize,
     pub points: Vec<Checkpoint>, parked: VecDeque<Parked>,
@@ -271,7 +271,7 @@ impl Engine {
             pool: Pool::new(cfg.threads), moe: Moe::default(), stats: Stats::default(), layers, ple, head, out, mtp, experts,
             embd: g.t("token_embd.weight")?.map(true)?, ple_map, ple_mul: g.us("qwen4exp.ple.layer_multipliers")?, ple_off: g.us("qwen4exp.ple.head_offsets")?, ple_mod: g.us("qwen4exp.ple.head_vocab_sizes")?,
             small, big: Scratch::default(), logits, hprev, arena, slots: vec![None; n], slot_of: vec![NONE; LAYERS * 256], borrowed: 0, kv_chunks: 0, kv_tab,
-            score: vec![0.0; LAYERS * 256], gain: 1.0, missed: vec![], inflight: VecDeque::new(), sent: (0..MAX_SWAP).map(|_| gpu.event()).collect(),
+            cpu_cost: 1.0, score: vec![0.0; LAYERS * 256], gain: 1.0, missed: vec![], inflight: VecDeque::new(), sent: (0..MAX_SWAP).map(|_| gpu.event()).collect(),
             keys: vec![], next_pos: 0, tog: 0, rep: 0, last_t: 0, points: vec![], parked: VecDeque::new(),
             h_emb: gpu.pinned(b * D * 2), h_x: gpu.pinned(b * D), h_route: gpu.pinned(b * 257), h_out: gpu.pinned(b * D), h_pos: gpu.pinned(b * 3), h_rows: gpu.pinned(b * 32 + 8192), h_tab: gpu.pinned(ctx / CHUNK + 1), h_logits: gpu.pinned(SMALL * VOCAB), h_draft: { let mut p = gpu.pinned(VOCAB); p.fill(f32::NEG_INFINITY); p },
             ev, up: (0..STAGES).map(|_| gpu.event()).collect(), used: (0..STAGES).map(|_| gpu.event()).collect(), gpu, cfg,
@@ -415,27 +415,36 @@ impl Engine {
     fn moe_small(&mut self, s: &Scratch, l: usize, top: &[[(u8, f32); 8]]) -> bool {
         let (g, t, draft) = (&self.gpu, top.len(), l == LAYERS);
         // h_rows can be reused: the wait on the routing above means the GPU has consumed the previous upload
-        let (mut n, mut off) = (0usize, vec![0u32]);
-        let jobs = unsafe { std::slice::from_raw_parts_mut(self.h_rows.as_mut_ptr() as *mut GpuJob, 64) };
+        let mut hit: Vec<(u8, u32, f32)> = Vec::with_capacity(8 * t);
         let mut miss: Vec<(u8, u32, f32)> = vec![];
         for (i, row) in top.iter().enumerate() {
             for &(e, p) in row {
                 let id = l * 256 + e as usize;
-                let w = if draft { self.mtp.experts + (e as usize * EXPERT) as u64 } else {
-                    self.score[id] += self.gain;
-                    match self.slot_of[id] { NONE => { miss.push((e, i as u32, p)); continue } s => self.slot_ptr(s as usize) }
-                };
-                jobs[n] = GpuJob { w, tok: i as u32, p };
-                n += 1;
+                if !draft { self.score[id] += self.gain }
+                if draft || self.slot_of[id] != NONE { hit.push((e, i as u32, p)) } else { miss.push((e, i as u32, p)) }
             }
-            off.push(n as u32);
         }
+        let n = hit.len();
         if n > 0 {
-            self.h_rows[256..][..off.len()].copy_from_slice(&off);
+            hit.sort_by_key(|h| h.0);
+            // [64 shares of 16 bytes][64 pairs of 8 bytes]
+            let (mut jobs, mut last) = (0, usize::MAX);
+            for (k, &(e, tok, p)) in hit.iter().enumerate() {
+                if last != e as usize || self.h_rows[jobs * 4 - 1] == 4 {
+                    let w = if draft { self.mtp.experts + (e as usize * EXPERT) as u64 } else { self.arena + (self.slot_of[l * 256 + e as usize] as usize * EXPERT) as u64 };
+                    self.h_rows[jobs * 4..jobs * 4 + 4].copy_from_slice(&[w as u32, (w >> 32) as u32, k as u32, 0]);
+                    jobs += 1;
+                    last = e as usize;
+                }
+                self.h_rows[jobs * 4 - 1] += 1;
+                self.h_rows[256 + 2 * k] = tok;
+                self.h_rows[257 + 2 * k] = p.to_bits();
+            }
             let d = s.rows;
-            self.send(d, &self.h_rows[..256 + 16]);
-            g.run(if draft { "moe_gu_0" } else { "moe_gu_k" }, (64, n), 256, args![d, s.mixed, s.xn]);
-            g.run(if draft { "moe_down_0" } else { "moe_down_k" }, (256, t), 256, args![d, d + 1024, s.xn, s.out]);
+            self.send(d, &self.h_rows[..256 + 2 * n]);
+            g.run(if draft { "share_gu_0" } else { "share_gu_k" }, (64, jobs), 256, args![d, d + 1024, s.mixed, s.xn]);
+            let down = match (draft, t) { (true, 1) => "share_down_0_1", (true, 2..=4) => "share_down_0_4", (true, _) => "share_down_0_8", (_, 1) => "share_down_k_1", (_, 2..=4) => "share_down_k_4", _ => "share_down_k_8" };
+            g.run(down, (256, 1), 256, args![d, jobs, d + 1024, s.xn, s.out]);
         }
         if draft { return false }
         self.stats.hit += n as u64;
@@ -473,7 +482,8 @@ impl Engine {
             if self.slot_of[id] == NONE { miss.push(e) } else { hits.push(e) }
         }
         miss.sort_by_key(|&e| lists[e].len());
-        let cost = |e: usize| 40e-6 + 2.2e-6 * lists[e].len() as f64;
+        let k = self.cpu_cost;
+        let cost = |e: usize| k * (40e-6 + 2.2e-6 * lists[e].len() as f64);
         let (mut n_cpu, mut t_cpu) = (0, 0.0);
         while n_cpu < miss.len() && t_cpu + cost(miss[n_cpu]) <= (miss.len() - n_cpu - 1) as f64 * 135e-6 + 1e-4 { t_cpu += cost(miss[n_cpu]); n_cpu += 1 }
         let ups = miss.split_off(n_cpu);
@@ -552,7 +562,10 @@ impl Engine {
             }
         }
         if miss.is_empty() { return false }
+        g.record(self.ev, g.main);
         self.run_cpu(t);
+        // whoever finishes last should get less work next time
+        if !ups.is_empty() { self.cpu_cost = (self.cpu_cost * if self.gpu.done(self.ev) { 1.04 } else { 0.97 }).clamp(0.2, 5.0) }
         true
     }
 }
@@ -568,10 +581,5 @@ pub fn mem_available() -> usize {
     let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     s.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.trim().parse::<usize>().ok()).unwrap_or(0) << 10
 }
-/// Argument block of the small expert kernels, as in kernels.cu.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GpuJob { w: Ptr, tok: u32, p: f32 }
-
 #[path = "forward.rs"]
 mod forward;

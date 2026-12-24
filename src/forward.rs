@@ -288,6 +288,8 @@ impl Engine {
         // the cells of the accepted tokens are rewritten from their true residuals, then `next` follows
         let mut toks = kept.to_vec();
         toks.push(next.clone());
+        let mut ahead = vec![next.clone()];
+        self.prefetch(&ahead);
         let mut c0 = n - kept.len();
         let mut pos = next.pos[0];
         let mut first = true;
@@ -313,6 +315,9 @@ impl Engine {
             c0 += t;
             pos += 1;
             toks = vec![Tok { key: id as u64, pos: [pos; 3], emb: None }];
+            // the verification needs its n-gram rows soon: start reading them from disk
+            ahead.push(toks[0].clone());
+            self.prefetch(&ahead);
         }
         out
     }

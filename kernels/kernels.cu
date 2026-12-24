@@ -407,21 +407,42 @@ template <class W> DEV void gu_body(const Job* jobs, const float* x, float* h, s
     g = wsum(g); u = wsum(u);
     if (lane == 0) h[blockIdx.y * 512 + row] = silu(g) * u;
 }
-// out[tok][row] = sum of p * down . h over the jobs of the token (jobs are sorted by token, off has T+1 entries)
-template <class W> DEV void down_body(const Job* jobs, const int* off, const float* h, float* out, size_t msz) {
-    int t = blockIdx.y, r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; float a = 0;
-    for (int j = off[t]; j < off[t + 1]; j++) {
-        Job jb = jobs[j]; float q = 0;
-        for (int c = lane * 4; c < 512; c += 128) { float4 v = *(const float4*)(h + j * 512 + c), w = W::get((const char*)jb.w + 2 * msz, 512, r, c); q += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
-        a += q * jb.p;
+// Small batches: tokens of a round often pick the same expert, whose weights are then read once.
+struct Share { u64 w; int first, n; }; // pairs [first, first + n), n <= 4
+struct Pair { int tok; float p; };
+template <class W, int G> DEV void share_gu(const char* m, const Pair* pr, const float* x, float* h, int row, int lane, size_t msz) {
+    float g[G], u[G]; for (int i = 0; i < G; i++) g[i] = u[i] = 0;
+    for (int j = lane * 4; j < 2048; j += 128) {
+        float4 a = W::get(m, 2048, row, j), b = W::get(m + msz, 2048, row, j);
+        for (int i = 0; i < G; i++) { float4 v = *(const float4*)(x + pr[i].tok * 2048 + j); g[i] += a.x * v.x + a.y * v.y + a.z * v.z + a.w * v.w; u[i] += b.x * v.x + b.y * v.y + b.z * v.z + b.w * v.w; }
     }
-    a = wsum(a);
-    if (lane == 0) out[(size_t)t * 2048 + r] += a;
+    for (int i = 0; i < G; i++) { float gg = wsum(g[i]), uu = wsum(u[i]); if (lane == 0) h[i * 512 + row] = silu(gg) * uu; }
 }
+template <class W> DEV void share_gu_body(const Share* jobs, const Pair* pr, const float* x, float* h, size_t msz) {
+    Share s = jobs[blockIdx.y]; int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; const char* m = (const char*)s.w; pr += s.first; h += s.first * 512;
+    switch (s.n) { case 1: share_gu<W, 1>(m, pr, x, h, row, lane, msz); break; case 2: share_gu<W, 2>(m, pr, x, h, row, lane, msz); break;
+        case 3: share_gu<W, 3>(m, pr, x, h, row, lane, msz); break; default: share_gu<W, 4>(m, pr, x, h, row, lane, msz); }
+}
+// out[tok][row] += sum of p * down . h over every expert
+template <class W, int T> DEV void share_down_body(const Share* jobs, int njobs, const Pair* pr, const float* h, float* out, size_t msz) {
+    int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; float a[T]; for (int t = 0; t < T; t++) a[t] = 0;
+    for (int j = 0; j < njobs; j++) {
+        Share s = jobs[j]; float q[4] = {0, 0, 0, 0}; const char* m = (const char*)s.w + 2 * msz;
+        for (int c = lane * 4; c < 512; c += 128) {
+            float4 w = W::get(m, 512, r, c);
+            for (int i = 0; i < s.n; i++) { float4 v = *(const float4*)(h + (s.first + i) * 512 + c); q[i] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
+        }
+        for (int i = 0; i < s.n; i++) { Pair p = pr[s.first + i]; float v = q[i] * p.p; for (int t = 0; t < T; t++) if (t == p.tok) a[t] += v; }
+    }
+    for (int t = 0; t < T; t++) { float v = wsum(a[t]); if (lane == 0) out[t * 2048 + r] += v; }
+}
+#define SHARE(name, W) \
+    K share_gu_##name(const Share* j, const Pair* p, const float* x, float* h) { share_gu_body<W>(j, p, x, h, 589824); } \
+    K share_down_##name##_1(const Share* j, int n, const Pair* p, const float* h, float* o) { share_down_body<W, 1>(j, n, p, h, o, 589824); } \
+    K share_down_##name##_4(const Share* j, int n, const Pair* p, const float* h, float* o) { share_down_body<W, 4>(j, n, p, h, o, 589824); } \
+    K share_down_##name##_8(const Share* j, int n, const Pair* p, const float* h, float* o) { share_down_body<W, 8>(j, n, p, h, o, 589824); }
+SHARE(k, Q4K) SHARE(0, Q40)
 K moe_gu_k(const Job* j, const float* x, float* h) { gu_body<Q4K>(j, x, h, 589824); }
-K moe_gu_0(const Job* j, const float* x, float* h) { gu_body<Q40>(j, x, h, 589824); }
-K moe_down_k(const Job* j, const int* off, const float* h, float* out) { down_body<Q4K>(j, off, h, out, 589824); }
-K moe_down_0(const Job* j, const int* off, const float* h, float* out) { down_body<Q40>(j, off, h, out, 589824); }
 // shared expert: gu = [gate | up], scaled by its own sigmoid gate (row 256 of the router output)
 K shexp_glu(const float* gu, const float* route, float* h) { size_t t = blockIdx.x; int i = threadIdx.x; float s = sigm(route[t * 257 + 256]);
     for (; i < 512; i += 256) h[t * 512 + i] = silu(gu[t * 1024 + i]) * gu[t * 1024 + 512 + i] * s; }
