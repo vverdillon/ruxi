@@ -1,6 +1,6 @@
 //! Sampling, and the speculative generation loop.
 use crate::engine::{Engine, SMALL, Tok, VOCAB, Want};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::{collections::HashMap, time::Instant};
 
 #[derive(Clone, Debug)]
@@ -28,14 +28,15 @@ pub fn top(l: &[f32], k: usize) -> Vec<(u32, f32)> {
     v
 }
 impl Sampling {
-    /// The distribution to draw from, best first.
+    /// The distribution to draw from, best first. Empty if the logits are NaN.
     fn dist(&self, l: &mut [f32], seen: &HashMap<u32, u32>) -> Vec<(u32, f32)> {
         for &(t, b) in &self.bias { if let Some(x) = l.get_mut(t as usize) { *x += b } }
         if self.freq != 0.0 || self.pres != 0.0 || self.repeat != 1.0 {
             for (&t, &n) in seen { let x = &mut l[t as usize]; *x -= self.freq * n as f32 + self.pres; *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat } }
         }
-        if self.temp <= 0.0 { return vec![(top(l, 1)[0].0, 1.0)] }
+        if self.temp <= 0.0 { return top(l, 1).iter().map(|x| (x.0, 1.0)).collect() }
         let mut v = top(l, if self.top_k == 0 { 1000 } else { self.top_k.min(1000) });
+        if v.is_empty() { return v }
         let m = v[0].1;
         for x in &mut v { x.1 = ((x.1 - m) / self.temp).exp() }
         let norm = |v: &mut Vec<(u32, f32)>| { let s: f32 = v.iter().map(|x| x.1).sum(); for x in v { x.1 /= s } };
@@ -66,7 +67,9 @@ pub fn generate(e: &mut Engine, toks: &[Tok], marks: &[usize], sp: &Sampling, dr
     rep.prompt_s = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     let (mut rng, mut seen) = (Rng::new(sp.seed), HashMap::new());
-    let mut x = draw(&sp.dist(&mut e.h_logits[..VOCAB], &seen), &mut rng);
+    let p = sp.dist(&mut e.h_logits[..VOCAB], &seen);
+    ensure!(!p.is_empty(), "the model returned NaN");
+    let mut x = draw(&p, &mut rng);
     let mut kept: Vec<Tok> = vec![];
     let room = e.cfg.ctx - e.keys.len();
     let max_new = max_new.min(room.saturating_sub(SMALL));
@@ -82,8 +85,9 @@ pub fn generate(e: &mut Engine, toks: &[Tok], marks: &[usize], sp: &Sampling, dr
         let mut sure = 1.0; // chance that everything drafted so far is accepted
         let d = e.draft(&kept, next.clone(), want, &mut |l| {
             // greedy requests still need a confidence: judge it at temperature 1
-            let conf = if sp.temp <= 0.0 { Sampling::default().dist(l, &HashMap::new())[0].1 } else { 1.0 };
+            let conf = if sp.temp <= 0.0 { Sampling::default().dist(l, &HashMap::new()).first().map_or(0.0, |x| x.1) } else { 1.0 };
             let q = sp.dist(l, &seen);
+            if q.is_empty() { return None }
             sure *= conf * q[0].1;
             if sure < dr.min_p { return None }
             let t = draw(&q, &mut rng);
@@ -102,6 +106,7 @@ pub fn generate(e: &mut Engine, toks: &[Tok], marks: &[usize], sp: &Sampling, dr
         let mut go = true;
         loop {
             let p = sp.dist(&mut e.h_logits[ok * VOCAB..(ok + 1) * VOCAB], &seen);
+            ensure!(!p.is_empty(), "the model returned NaN");
             if ok == d.len() { x = draw(&p, &mut rng); break }
             let of = |v: &[(u32, f32)], t| v.iter().find(|y| y.0 == t).map_or(0.0, |y| y.1);
             let (id, q) = (d[ok], &qs[ok]);
@@ -125,6 +130,7 @@ pub fn generate(e: &mut Engine, toks: &[Tok], marks: &[usize], sp: &Sampling, dr
         kept = batch;
         if !go { break }
     }
+    e.finish(&kept);
     rep.new_s = t1.elapsed().as_secs_f64();
     Ok(rep)
 }

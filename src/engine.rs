@@ -47,13 +47,14 @@ struct Mtp { layer: Layer, eh: Mat, en: Ptr, hn: Ptr, head: Hc, out: Mat, expert
 
 /// Device scratch for batches of up to `t` tokens.
 #[derive(Clone, Copy, Default)]
-struct Scratch { t: usize, res: Ptr, xn: Ptr, gate: Ptr, mid: Ptr, mixed: Ptr, proj: Ptr, proj2: Ptr, ba: Ptr, core: Ptr, out: Ptr, out2: Ptr, route: Ptr, gu: Ptr, h: Ptr, idx: Ptr, idxq: Ptr, sel: Ptr, pos: Ptr, emb: Ptr, rows: Ptr, x16: Ptr, w16: Ptr, lg: Ptr, lg_cap: usize, stage: Ptr, end: Ptr }
+struct Scratch { t: usize, res: Ptr, xn: Ptr, gate: Ptr, mid: Ptr, mixed: Ptr, proj: Ptr, proj2: Ptr, ba: Ptr, core: Ptr, out: Ptr, out2: Ptr, route: Ptr, gu: Ptr, h: Ptr, idx: Ptr, idxq: Ptr, sel: Ptr, pos: Ptr, emb: Ptr, rows: Ptr, pairs: Ptr, x16: Ptr, w16: Ptr, lg: Ptr, lg_cap: usize, stage: Ptr, end: Ptr }
 impl Scratch {
     fn new(base: Ptr, t: usize) -> Scratch {
         let mut p = base;
         let mut a = |n: usize| { let r = p; p += (n as u64 * F).next_multiple_of(256); r };
         let big = t > SMALL;
         let mut s = Scratch { t, res: a(t * HC), xn: a(t * HC), gate: a(t * HC), mid: a(t * 260), mixed: a(t * D), proj: a(t * 12288), proj2: a(t * HC), ba: a(t * 64), core: a(t * 4096), out: a(t * D), out2: a(t * D), route: a(t * 257), gu: a(t * 1024), h: a(t * 512), idx: a(t * 640), idxq: a(t * 512), sel: a(t * 512), pos: a(t * 3), emb: a(t * D), rows: a(t * 32 + 4096), ..Default::default() };
+        if !big { s.pairs = a(t * 8 * D) }
         if big { s.x16 = a(t.max(GEMM_MIN) * HC / 2); s.w16 = a(GROUP * 3 * (1 << 20) / 2); s.stage = a(0); a(STAGES * GROUP * EXPERT / 4); }
         // the QSA score and logit buffers reuse xn and gate in large batches
         if t >= 64 { s.lg = s.xn; s.lg_cap = t * 2 * HC } else { s.lg_cap = 8 * 32_816; s.lg = a(s.lg_cap) }
@@ -93,6 +94,8 @@ pub struct Engine {
     // host side of the transfers
     h_emb: Pinned<f32>, h_x: Pinned<f32>, h_route: Pinned<f32>, h_out: Pinned<f32>, h_pos: Pinned<i32>, h_rows: Pinned<u32>, h_tab: Pinned<u64>, pub h_logits: Pinned<f32>, h_draft: Pinned<f32>,
     ev: Event, up: Vec<Event>, used: Vec<Event>,
+    /// Fills new KV chunks with NaN, so that reading a cell nobody wrote shows. Set by `verify`.
+    pub poison: bool,
 }
 // Owned by one thread; pool workers only touch host tables and disjoint output rows.
 unsafe impl Send for Engine {}
@@ -254,8 +257,9 @@ impl Engine {
         let t1 = t0.elapsed();
 
         // cuBLAS loads its kernels lazily: do it before measuring what is left
+        // (at most 4 MB of zeros in, 2.1 MB out: all within the 7.9 MB of `logits`)
         gpu.zero(logits, 4 << 20);
-        for (m, k) in [(1024, 2048), (2048, 512), (8192, 256), (260, 8192)] { for n in [1, 7, 64] { gpu.gemm(logits, logits, logits + (8 << 20), m, n.min(k), k.min(1024), k.min(1024), m, 1.0) } }
+        for (m, k) in [(1024, 2048), (2048, 512), (8192, 256), (260, 8192)] { for n in [1, 7, 64] { gpu.gemm(logits, logits, logits + (5 << 20), m, n.min(k), k.min(1024), k.min(1024), m, 1.0) } }
         gpu.sync(gpu.main);
         let n = gpu.mem_free().saturating_sub(cfg.reserve) / EXPERT;
         let bmax = Scratch::new(0, cfg.batch).end as usize;
@@ -265,16 +269,19 @@ impl Engine {
         let t = g.t("per_layer_token_embd.weight")?;
         ensure!(t.ty == gguf::IQ4_NL && t.dims[0] == 128, "unexpected n-gram table");
         let ple_map = t.map(true)?;
+        // page cache only, so it can be dropped: spares a disk read the first time a common token appears
+        let embd = g.t("token_embd.weight")?.map(true)?;
+        unsafe { libc::madvise((embd.as_ptr() as usize / 4096 * 4096) as _, DRAFT_IDS * D / 32 * 34, libc::MADV_WILLNEED) };
         let ev = gpu.event();
         let b = cfg.batch;
         let mut e = Engine {
             pool: Pool::new(cfg.threads), moe: Moe::default(), stats: Stats::default(), layers, ple, head, out, mtp, experts,
-            embd: g.t("token_embd.weight")?.map(true)?, ple_map, ple_mul: g.us("qwen4exp.ple.layer_multipliers")?, ple_off: g.us("qwen4exp.ple.head_offsets")?, ple_mod: g.us("qwen4exp.ple.head_vocab_sizes")?,
+            embd, ple_map, ple_mul: g.us("qwen4exp.ple.layer_multipliers")?, ple_off: g.us("qwen4exp.ple.head_offsets")?, ple_mod: g.us("qwen4exp.ple.head_vocab_sizes")?,
             small, big: Scratch::default(), logits, hprev, arena, slots: vec![None; n], slot_of: vec![NONE; LAYERS * 256], borrowed: 0, kv_chunks: 0, kv_tab,
             cpu_cost: 1.0, score: vec![0.0; LAYERS * 256], gain: 1.0, missed: vec![], inflight: VecDeque::new(), sent: (0..MAX_SWAP).map(|_| gpu.event()).collect(),
             keys: vec![], next_pos: 0, tog: 0, rep: 0, last_t: 0, points: vec![], parked: VecDeque::new(),
             h_emb: gpu.pinned(b * D * 2), h_x: gpu.pinned(b * D), h_route: gpu.pinned(b * 257), h_out: gpu.pinned(b * D), h_pos: gpu.pinned(b * 3), h_rows: gpu.pinned(b * 32 + 8192), h_tab: gpu.pinned(ctx / CHUNK + 1), h_logits: gpu.pinned(SMALL * VOCAB), h_draft: { let mut p = gpu.pinned(VOCAB); p.fill(f32::NEG_INFINITY); p },
-            ev, up: (0..STAGES).map(|_| gpu.event()).collect(), used: (0..STAGES).map(|_| gpu.event()).collect(), gpu, cfg,
+            poison: false, ev, up: (0..STAGES).map(|_| gpu.event()).collect(), used: (0..STAGES).map(|_| gpu.event()).collect(), gpu, cfg,
         };
         e.fill_cache();
         eprintln!("loaded in {:.1} s ({:.1} s of reads), {n} expert slots in VRAM ({:.0}% of the model's experts)", t0.elapsed().as_secs_f32(), t1.as_secs_f32(), n as f32 / 102.4);
@@ -293,8 +300,8 @@ impl Engine {
     fn mm(&self, s: &Scratch, w: &Mat, x: Ptr, ldx: usize, y: Ptr, ldy: usize, t: usize, mul: f32, ns: usize) {
         if t <= GEMM_MIN {
             let k = match w.kind { Kind::Q8 => ["mm_q8_1", "mm_q8_2", "mm_q8_3", "mm_q8_4"], Kind::Q4 => ["mm_q4_1", "mm_q4_2", "mm_q4_3", "mm_q4_4"], Kind::Bf => ["mm_bf_1", "mm_bf_2", "mm_bf_3", "mm_bf_4"], Kind::F32 => ["mm_f32_1", "mm_f32_2", "mm_f32_3", "mm_f32_4"] };
-            let wide = match w.kind { Kind::Q8 => ["wide_q8_1", "wide_q8_2", "wide_q8_3", "wide_q8_4"], _ => ["wide_bf_1", "wide_bf_2", "wide_bf_3", "wide_bf_4"] };
-            let is_wide = w.nin == HC && w.nout == 260 && matches!(w.kind, Kind::Q8 | Kind::Bf);
+            let wide = match w.kind { Kind::Q8 => ["wide_q8_1", "wide_q8_2", "wide_q8_3", "wide_q8_4"], Kind::F32 => ["wide_f32_1", "wide_f32_2", "wide_f32_3", "wide_f32_4"], _ => ["wide_bf_1", "wide_bf_2", "wide_bf_3", "wide_bf_4"] };
+            let is_wide = w.nout <= 260 && w.kind != Kind::Q4;
             let mut i = 0;
             while i < t {
                 let g = (t - i).min(4);
@@ -322,7 +329,7 @@ impl Engine {
     fn hc_mix(&self, s: &Scratch, h: &Hc, xn: Ptr, t: usize) {
         self.mm(s, &h.down, xn, HC, s.mid, 260, t, 0.25, 256);
         self.mm(s, &h.up, s.mid, 260, s.gate, HC, t, 1.0, 0);
-        self.gpu.run("hc_mix", (t, 1), 256, args![xn, s.gate, s.mixed]);
+        self.gpu.run("hc_mix", (t, 4), 256, args![xn, s.gate, s.mixed]);
     }
 
     // ------------------------------------------------------------ token mixers
@@ -337,7 +344,7 @@ impl Engine {
             self.gpu.run("gdn_conv", (t * 32, 1), 256, args![hist, s.proj, g.conv, s.proj2, k, v]);
         }
         self.gpu.run("gdn_state", (512, 1), 256, args![g.state, g.k[old], g.v[old], g.bas[old], r, s.proj2, k, v, ba, t, keep as i32, g.dt, g.a, s.core]);
-        self.gpu.run("hist_keep", (if keep { 3 + t } else { 3 }, 1), 256, args![hist, s.proj, 12288, 3, if keep { 0 } else { t }, g.hist[new]]);
+        self.gpu.run("hist_keep", (if keep { 3 + t } else { 3 }, 8), 256, args![hist, s.proj, 12288, 3, if keep { 0 } else { t }, g.hist[new]]);
         if t > 0 {
             self.gpu.run("gdn_out", (t * 16, 1), 256, args![s.core, g.norm, s.proj]);
             self.mm(s, &g.out, s.core, 4096, s.out, D, t, 1.0, 0);
@@ -380,8 +387,12 @@ impl Engine {
         let f = if draft { &self.mtp.layer.ffn } else { &self.layers[l].ffn };
         let g = &self.gpu;
         self.mm(s, &f.route, s.mixed, D, s.route, 257, t, 1.0, 0);
-        g.download(g.main, &mut self.h_route[..t * 257], s.route);
-        if !draft { g.download(g.main, &mut self.h_x[..t * D], s.mixed) }
+        let (nr, nx) = (t * 257, if draft { 0 } else { t * D });
+        if t <= SMALL { g.run("push_route", (nr.div_ceil(256) + nx / 256, 1), 256, args![s.route, s.mixed, self.h_route.as_ptr() as Ptr, self.h_x.as_ptr() as Ptr, nr, nx]) }
+        else {
+            g.download(g.main, &mut self.h_route[..nr], s.route);
+            g.download(g.main, &mut self.h_x[..nx], s.mixed);
+        }
         g.record(self.ev, g.main);
         self.mm(s, &f.gu, s.mixed, D, s.gu, 1024, t, 1.0, 0);
         g.run("shexp_glu", (t, 1), 256, args![s.gu, s.route, s.h]);
@@ -443,8 +454,8 @@ impl Engine {
             let d = s.rows;
             self.send(d, &self.h_rows[..256 + 2 * n]);
             g.run(if draft { "share_gu_0" } else { "share_gu_k" }, (64, jobs), 256, args![d, d + 1024, s.mixed, s.xn]);
-            let down = match (draft, t) { (true, 1) => "share_down_0_1", (true, 2..=4) => "share_down_0_4", (true, _) => "share_down_0_8", (_, 1) => "share_down_k_1", (_, 2..=4) => "share_down_k_4", _ => "share_down_k_8" };
-            g.run(down, (256, 1), 256, args![d, jobs, d + 1024, s.xn, s.out]);
+            g.run(if draft { "share_down_0" } else { "share_down_k" }, (256, jobs), 256, args![d, s.xn, s.pairs]);
+            g.run("share_sum", (8, t), 256, args![d + 1024, n, s.pairs, s.out]);
         }
         if draft { return false }
         self.stats.hit += n as u64;

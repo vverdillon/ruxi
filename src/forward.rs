@@ -114,6 +114,7 @@ impl Engine {
             assert!(top - CHUNK_SLOTS >= self.borrowed, "no VRAM left for the KV cache");
             for s in top - CHUNK_SLOTS..top { self.assign(s, None) }
             self.h_tab[self.kv_chunks] = self.slot_ptr(top - CHUNK_SLOTS);
+            if self.poison { self.gpu.fill(self.slot_ptr(top - CHUNK_SLOTS), 0xff, CHUNK_SLOTS * EXPERT) }
             self.kv_chunks += 1;
         }
         self.gpu.upload(self.gpu.main, self.kv_tab, &self.h_tab[..self.kv_chunks]);
@@ -210,7 +211,7 @@ impl Engine {
                 let old = p.hist[self.tog] + (self.rep * HC) as u64 * F;
                 g.run("ple_gate", (t * 4, 1), 256, args![s.proj, s.res, p.nk, p.nq, p.nc, s.proj2, s.gate]);
                 g.run("ple_conv", (t, 1), 256, args![old, s.gate, s.proj2, p.conv, s.res]);
-                g.run("hist_keep", (if keep { 9 + t } else { 9 }, 1), 256, args![old, s.gate, HC, 9, if keep { 0 } else { t }, p.hist[1 - self.tog]]);
+                g.run("hist_keep", (if keep { 9 + t } else { 9 }, 8), 256, args![old, s.gate, HC, 9, if keep { 0 } else { t }, p.hist[1 - self.tog]]);
             }
             self.combine(&s, t, add, cpu, inj, self.layers[l].hc.norm);
             let y = &self.layers[l];
@@ -321,6 +322,20 @@ impl Engine {
         }
         out
     }
+    /// End of an answer: brings the draft layer up to date with the tokens of the last round, as `draft` would have done.
+    /// Without this its last cells hold whatever was in memory, and a later turn that attends to them drafts nonsense.
+    pub fn finish(&mut self, kept: &[Tok]) {
+        if kept.is_empty() { return }
+        self.sync();
+        let (s, t) = (self.small, kept.len());
+        self.embed(kept, self.h_emb.as_ptr() as *mut f32);
+        for (i, x) in kept.iter().enumerate() { self.h_pos[i * 3..i * 3 + 3].copy_from_slice(&x.pos) }
+        self.send(s.emb, &self.h_emb[..t * D]);
+        self.send(s.pos, &self.h_pos[..t * 3]);
+        self.draft_layer(&s, t, self.keys.len() - t, self.hprev, s.res, false);
+        self.set_residual(t - 1);
+        self.sync();
+    }
     /// Keeps the first n tokens of the last revocable batch.
     pub fn commit(&mut self, n: usize) {
         assert!(n <= self.last_t);
@@ -364,7 +379,7 @@ impl Engine {
         let s = self.small;
         for y in &self.layers { if let Mixer::Gdn(x) = &y.mix { self.gdn(&s, x, 0, true) } }
         let old = self.ple.hist[self.tog] + (self.rep * HC) as u64 * F;
-        self.gpu.run("hist_keep", (9, 1), 256, args![old, old, HC, 9, 0, self.ple.hist[1 - self.tog]]);
+        self.gpu.run("hist_keep", (9, 8), 256, args![old, old, HC, 9, 0, self.ple.hist[1 - self.tog]]);
         self.tog = 1 - self.tog;
         self.rep = 0;
     }

@@ -60,7 +60,7 @@ template <class W, int G> DEV void mm_body(const void* d, const void* s, const f
     K name##_4(const void* d, const void* s, const float* x, float* y, int nin, int nout, int ldx, int ldy, float mul, int ns) { mm_body<W, 4>(d, s, x, y, nin, nout, ldx, ldy, mul, ns); }
 MM(mm_q8, Q8) MM(mm_q4, Q4) MM(mm_bf, B16) MM(mm_f32, F32)
 
-// Few long rows (8192 -> 260): one warp per row would leave most of the GPU idle, so 8 warps share each row.
+// Matrices with few rows (8192 -> 260, router): one warp per row would leave most of the GPU idle, so 8 warps share each row.
 template <class W, int G> DEV void wide_body(const void* d, const void* s, const float* x, float* y, int nin, int ldx, int ldy, float mul, int nsilu) {
     __shared__ float part[G][8];
     int row = blockIdx.x, wp = threadIdx.x / 32, lane = threadIdx.x % 32, n = nin / 8;
@@ -75,6 +75,7 @@ template <class W, int G> DEV void wide_body(const void* d, const void* s, const
 }
 #define WIDE(name, W, G) K name##_##G(const void* d, const void* s, const float* x, float* y, int nin, int ldx, int ldy, float mul, int ns) { wide_body<W, G>(d, s, x, y, nin, ldx, ldy, mul, ns); }
 WIDE(wide_q8, Q8, 1) WIDE(wide_q8, Q8, 2) WIDE(wide_q8, Q8, 3) WIDE(wide_q8, Q8, 4)
+WIDE(wide_f32, F32, 1) WIDE(wide_f32, F32, 2) WIDE(wide_f32, F32, 3) WIDE(wide_f32, F32, 4)
 WIDE(wide_bf, B16, 1) WIDE(wide_bf, B16, 2) WIDE(wide_bf, B16, 3) WIDE(wide_bf, B16, 4)
 
 // ---------------------------------------------------------------- helpers for the cuBLAS (large batch) path
@@ -114,7 +115,7 @@ K hc_norm(float* res, const float* out, const float* out2, const float* inj, int
 }
 K hc_mix(const float* xn, const float* gate, float* out) {
     size_t t = blockIdx.x;
-    for (int k = threadIdx.x; k < 2048; k += 256) {
+    for (int k = blockIdx.y * 512 + threadIdx.x, e = blockIdx.y * 512 + 512; k < e; k += 256) {
         float a = 0; for (int c = 0; c < 4; c++) { size_t j = t * 8192 + c * 2048 + k; a += xn[j] * sigm(gate[j]); }
         out[t * 2048 + k] = a * 0.25f;
     }
@@ -154,10 +155,15 @@ K ple_conv(const float* old, const float* cur, const float* gated, const uint16_
 // convolution history: rows start.. of the sequence [nh old rows | current rows], one block per row
 K hist_keep(const float* old, const float* cur, int stride, int nh, int start, float* dst) {
     int i = blockIdx.x, r = i - nh + start;
-    for (int c = threadIdx.x; c < 8192; c += 256) dst[i * 8192 + c] = r < 0 ? old[(r + nh) * 8192 + c] : cur[(size_t)r * stride + c];
+    for (int c = blockIdx.y * 1024 + threadIdx.x, e = blockIdx.y * 1024 + 1024; c < e; c += 256) dst[i * 8192 + c] = r < 0 ? old[(r + nh) * 8192 + c] : cur[(size_t)r * stride + c];
 }
 // Reads pinned host memory directly: small inputs must not queue behind expert uploads in the copy engine.
 K pull(const float* src, float* dst, int n) { for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) dst[i] = src[i]; }
+// Routing and expert inputs straight into pinned host memory: saves a hand-over to the copy engine in every layer.
+K push_route(const float* route, const float* x, float* hr, float* hx, int nr, int nx) {
+    int i = blockIdx.x * 256 + threadIdx.x; if (i < nr) { hr[i] = route[i]; return; }
+    i -= (nr + 255) / 256 * 256; if (i >= 0 && i < nx) hx[i] = x[i];
+}
 
 // ---------------------------------------------------------------- gated delta net (linear attention)
 // old: the 3 raw projection rows before token 0. Writes q, k (unit norm per head) and v.
@@ -368,12 +374,20 @@ K qsa_out(const float* lg, const int* sel, const u64* tab, int layer, int cell0,
     s = 0; for (int i = 0; i < 8; i++) s += acc[0][i];
     __syncthreads();
     float a[8]; for (int i = 0; i < 8; i++) a[i] = 0;
-    for (int i = wp; i < NSLOT; i += 8) {
-        float w = p[i]; if (w < 1e-6f) continue; // relative to the largest: below the error of the int8 cache
-        int cell = cell_of(sl, c, i); if (cell < 0) continue;
-        int2 v = ((const int2*)kv_d(tab, layer, 1, h / 8, cell))[lane]; w *= __half2float(kv_s(tab, layer, 1, h / 8, cell)[lane / 4]);
-        a[0] += w * (int8_t)v.x; a[1] += w * (int8_t)(v.x >> 8); a[2] += w * (int8_t)(v.x >> 16); a[3] += w * (v.x >> 24);
-        a[4] += w * (int8_t)v.y; a[5] += w * (int8_t)(v.y >> 8); a[6] += w * (int8_t)(v.y >> 16); a[7] += w * (v.y >> 24);
+    int pend[4], np = 0;
+    for (int i = wp; i < NSLOT + 32; i += 8) { // four slots at a time, so that their loads overlap
+        if (i < NSLOT) { if (p[i] < 1e-6f) continue; pend[np++] = i; if (np < 4) continue; } // relative to the largest: below the error of the int8 cache
+        if (np == 0) break;
+        int2 v[4]; float w[4]; int cell[4];
+        for (int k = 0; k < 4; k++) { w[k] = k < np ? p[pend[k]] : 0; if (k >= np) pend[k] = pend[0]; }
+        for (int k = 0; k < 4; k++) { cell[k] = cell_of(sl, c, pend[k]); if (cell[k] < 0) { cell[k] = 0; w[k] = 0; } }
+        for (int k = 0; k < 4; k++) { v[k] = ((const int2*)kv_d(tab, layer, 1, h / 8, cell[k]))[lane]; w[k] *= __half2float(kv_s(tab, layer, 1, h / 8, cell[k])[lane / 4]); }
+        for (int k = 0; k < 4; k++) {
+            a[0] += w[k] * (int8_t)v[k].x; a[1] += w[k] * (int8_t)(v[k].x >> 8); a[2] += w[k] * (int8_t)(v[k].x >> 16); a[3] += w[k] * (v[k].x >> 24);
+            a[4] += w[k] * (int8_t)v[k].y; a[5] += w[k] * (int8_t)(v[k].y >> 8); a[6] += w[k] * (int8_t)(v[k].y >> 16); a[7] += w[k] * (v[k].y >> 24);
+        }
+        np = 0;
+        if (i >= NSLOT) break;
     }
     for (int i = 0; i < 8; i++) acc[wp][lane * 8 + i] = a[i];
     __syncthreads();
@@ -423,24 +437,27 @@ template <class W> DEV void share_gu_body(const Share* jobs, const Pair* pr, con
     switch (s.n) { case 1: share_gu<W, 1>(m, pr, x, h, row, lane, msz); break; case 2: share_gu<W, 2>(m, pr, x, h, row, lane, msz); break;
         case 3: share_gu<W, 3>(m, pr, x, h, row, lane, msz); break; default: share_gu<W, 4>(m, pr, x, h, row, lane, msz); }
 }
-// out[tok][row] += sum of p * down . h over every expert
-template <class W, int T> DEV void share_down_body(const Share* jobs, int njobs, const Pair* pr, const float* h, float* out, size_t msz) {
-    int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; float a[T]; for (int t = 0; t < T; t++) a[t] = 0;
-    for (int j = 0; j < njobs; j++) {
-        Share s = jobs[j]; float q[4] = {0, 0, 0, 0}; const char* m = (const char*)s.w + 2 * msz;
-        for (int c = lane * 4; c < 512; c += 128) {
-            float4 w = W::get(m, 512, r, c);
-            for (int i = 0; i < s.n; i++) { float4 v = *(const float4*)(h + (s.first + i) * 512 + c); q[i] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
-        }
-        for (int i = 0; i < s.n; i++) { Pair p = pr[s.first + i]; float v = q[i] * p.p; for (int t = 0; t < T; t++) if (t == p.tok) a[t] += v; }
+// y[pair][row] = down . h; one block per (expert, 8 rows). share_sum then adds the pairs up by token.
+template <class W, int G> DEV void share_down(const char* m, const float* h, float* y, int r, int lane) {
+    float q[G]; for (int i = 0; i < G; i++) q[i] = 0;
+    for (int c = lane * 4; c < 512; c += 128) {
+        float4 w = W::get(m, 512, r, c);
+        for (int i = 0; i < G; i++) { float4 v = *(const float4*)(h + i * 512 + c); q[i] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
     }
-    for (int t = 0; t < T; t++) { float v = wsum(a[t]); if (lane == 0) out[t * 2048 + r] += v; }
+    for (int i = 0; i < G; i++) { float v = wsum(q[i]); if (lane == 0) y[i * 2048 + r] = v; }
+}
+template <class W> DEV void share_down_body(const Share* jobs, const float* h, float* y, size_t msz) {
+    Share s = jobs[blockIdx.y]; int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; const char* m = (const char*)s.w + 2 * msz; h += s.first * 512; y += s.first * 2048;
+    switch (s.n) { case 1: share_down<W, 1>(m, h, y, r, lane); break; case 2: share_down<W, 2>(m, h, y, r, lane); break; case 3: share_down<W, 3>(m, h, y, r, lane); break; default: share_down<W, 4>(m, h, y, r, lane); }
+}
+K share_sum(const Pair* pr, int n, const float* y, float* out) { // block per (256 columns, token)
+    int c = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y; float a = 0;
+    for (int i = 0; i < n; i++) if (pr[i].tok == t) a += pr[i].p * y[i * 2048 + c];
+    out[t * 2048 + c] += a;
 }
 #define SHARE(name, W) \
     K share_gu_##name(const Share* j, const Pair* p, const float* x, float* h) { share_gu_body<W>(j, p, x, h, 589824); } \
-    K share_down_##name##_1(const Share* j, int n, const Pair* p, const float* h, float* o) { share_down_body<W, 1>(j, n, p, h, o, 589824); } \
-    K share_down_##name##_4(const Share* j, int n, const Pair* p, const float* h, float* o) { share_down_body<W, 4>(j, n, p, h, o, 589824); } \
-    K share_down_##name##_8(const Share* j, int n, const Pair* p, const float* h, float* o) { share_down_body<W, 8>(j, n, p, h, o, 589824); }
+    K share_down_##name(const Share* j, const float* h, float* y) { share_down_body<W>(j, h, y, 589824); }
 SHARE(k, Q4K) SHARE(0, Q40)
 K moe_gu_k(const Job* j, const float* x, float* h) { gu_body<Q4K>(j, x, h, 589824); }
 // shared expert: gu = [gate | up], scaled by its own sigmoid gate (row 256 of the router output)

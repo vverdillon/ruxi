@@ -107,7 +107,8 @@ impl Gpu {
     }
     /// Pins existing memory for DMA. False when the system refuses: copies then go through the driver's bounce buffer.
     pub fn register(&self, p: *mut u8, n: usize) -> bool { unsafe { cuMemHostRegister_v2(p as _, n, 0) == 0 } }
-    pub fn zero(&self, p: Ptr, n: usize) { ck(unsafe { cuMemsetD8Async(p, 0, n, self.main.0) }) }
+    pub fn zero(&self, p: Ptr, n: usize) { self.fill(p, 0, n) }
+    pub fn fill(&self, p: Ptr, byte: u8, n: usize) { ck(unsafe { cuMemsetD8Async(p, byte, n, self.main.0) }) }
     /// The source must stay alive and unchanged until the stream has run the copy.
     pub fn upload<T>(&self, st: Stream, d: Ptr, s: &[T]) { if !s.is_empty() { ck(unsafe { cuMemcpyHtoDAsync_v2(d, s.as_ptr() as _, size_of_val(s), st.0) }) } }
     pub fn download<T>(&self, st: Stream, d: &mut [T], s: Ptr) { if !d.is_empty() { ck(unsafe { cuMemcpyDtoHAsync_v2(d.as_mut_ptr() as _, s, size_of_val(d), st.0) }) } }
@@ -144,7 +145,8 @@ impl Gpu {
     }
     /// Profiling waits for every kernel: it slows everything down and includes about 5 us of launch time per call.
     fn log(&self, name: String, t0: std::time::Instant) {
-        self.sync(self.main);
+        let e = unsafe { cuStreamSynchronize(self.main.0) };
+        assert!(e == 0, "CUDA error {e} in {name}");
         let mut p = self.prof.as_ref().unwrap().borrow_mut();
         let e = p.entry(name).or_default();
         e.0 += 1;
