@@ -25,8 +25,32 @@ fn plain(m: &Model, s: &str) -> Vec<Tok> {
 
 pub fn bench(o: Opts) -> Result<()> {
     let m = Model::open(&o.model)?;
-    let (dr, scores) = (o.draft, o.scores.clone());
+    let (dr, scores, sweep) = (o.draft, o.scores.clone(), o.sweep.clone());
     let (mut e, _) = m.engine(o)?;
+    if !sweep.is_empty() {
+        let texts = ["Write a Rust function that parses a CSV line with quotes, with tests. Be complete.", "Explique en détail le fonctionnement d'un cache processeur, en français."];
+        let run = |e: &mut Engine, dr: Draft, n: usize| -> Result<(f64, usize, usize, usize)> {
+            let mut a = (0.0, 0, 0, 0);
+            for (i, t) in texts.iter().enumerate() {
+                let p = chat::render(&serde_json::json!({"messages": [{"role": "user", "content": t}]}), &m.tk, &m.ids, &Default::default(), &mut |_| unreachable!())?;
+                e.rewind(0);
+                let r = sample::generate(e, &place(&p, &mut |_| unreachable!())?, &[], &Sampling { seed: Some(7 + i as u64), ..Default::default() }, dr, n, &|| false, &mut |t| t != m.ids.im_end)?;
+                a = (a.0 + r.new_s, a.1 + r.new, a.2 + r.rounds, a.3 + r.accepted);
+            }
+            Ok(a)
+        };
+        run(&mut e, dr, 200)?; // warms the expert cache up
+        for c in sweep.split(',') {
+            let v: Vec<f32> = c.split(':').map(|x| x.parse()).collect::<Result<_, _>>()?;
+            ensure!(v.len() == 3, "a setting is draft:draft-min:swap");
+            e.cfg.swap = v[2] as usize;
+            e.stats = Default::default();
+            let (s, n, r, a) = run(&mut e, Draft { max: v[0] as usize, min_p: v[1] }, 250)?;
+            let st = e.stats;
+            println!("{c:12} {:5.1} tok/s | {:.1} ms/round, {:.2} accepted/round | cpu {:.1} ms, wait {:.1} ms | hit rate {:.0}%", n as f64 / s, s * 1e3 / r as f64, a as f64 / r as f64, st.t_cpu * 1e3 / r as f64, st.t_wait * 1e3 / r as f64, 100.0 * st.hit as f64 / (st.hit + st.cpu) as f64);
+        }
+        return Ok(());
+    }
     let src = include_str!("../kernels/kernels.cu").repeat(2);
     for (name, text, n) in [
         ("code", "Write a Rust function that parses a CSV line with quotes, with tests. Be complete.".to_string(), 400),

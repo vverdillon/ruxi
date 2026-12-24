@@ -24,13 +24,14 @@ Options:
   --threads N        CPU threads for the experts (12)
   --batch N          prompt batch, up to 4096 (2048)
   --draft N          tokens drafted per round, 0 to 6 (3)
-  --draft-min P      stop drafting below this confidence (0.35)
-  --swap N           experts exchanged in the VRAM cache after each round (4)
+  --draft-min P      stop drafting below this confidence (0.45)
+  --swap N           experts exchanged in the VRAM cache after each round (2)
+  --sweep LIST       bench only: compare draft:draft-min:swap settings, such as 2:0.4:4,3:0.3:8
   --reserve MIB      VRAM left to other programs (160)
   --park MIB         RAM for conversations set aside (512)
   --min-free MIB     RAM that must stay available to the system (2048)";
 
-pub struct Opts { pub cmd: String, pub dir: Option<PathBuf>, pub model: PathBuf, pub host: String, pub port: u16, pub draft: sample::Draft, pub cfg: engine::Config, pub scores: PathBuf }
+pub struct Opts { pub cmd: String, pub dir: Option<PathBuf>, pub model: PathBuf, pub host: String, pub port: u16, pub draft: sample::Draft, pub cfg: engine::Config, pub scores: PathBuf, pub sweep: String }
 
 fn find_model() -> Result<PathBuf> {
     let hub = std::env::var("HF_HOME").map(|h| Path::new(&h).join("hub")).unwrap_or(Path::new(&std::env::var("HOME")?).join(".cache/huggingface/hub"));
@@ -66,7 +67,7 @@ impl Model {
 
 fn parse() -> Result<Opts> {
     let home = std::env::var("HOME")?;
-    let mut o = Opts { cmd: "serve".into(), dir: None, model: PathBuf::new(), host: "127.0.0.1".into(), port: 9931, draft: sample::Draft { max: 3, min_p: 0.35 }, cfg: engine::Config { ctx: 131_072, threads: 12, batch: 2048, reserve: 160 << 20, swap: 4, park: 512 << 20, min_free: 2048 << 20 }, scores: Path::new(&home).join(".cache/ruxi/experts.bin") };
+    let mut o = Opts { cmd: "serve".into(), dir: None, model: PathBuf::new(), host: "127.0.0.1".into(), port: 9931, draft: sample::Draft { max: 3, min_p: 0.45 }, cfg: engine::Config { ctx: 131_072, threads: 12, batch: 2048, reserve: 160 << 20, swap: 2, park: 512 << 20, min_free: 2048 << 20 }, scores: Path::new(&home).join(".cache/ruxi/experts.bin"), sweep: String::new() };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut v = || a.next().with_context(|| format!("{k} needs a value"));
@@ -85,6 +86,7 @@ fn parse() -> Result<Opts> {
             "--reserve" => o.cfg.reserve = v()?.parse::<usize>()? << 20,
             "--park" => o.cfg.park = v()?.parse::<usize>()? << 20,
             "--min-free" => o.cfg.min_free = v()?.parse::<usize>()? << 20,
+            "--sweep" => o.sweep = v()?,
             "-h" | "--help" => { println!("{HELP}"); std::process::exit(0) }
             _ => bail!("unknown option {k}\n{HELP}"),
         }

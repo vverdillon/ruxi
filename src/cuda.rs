@@ -134,15 +134,18 @@ impl Gpu {
         let e = unsafe { cuLaunchKernel(self.func(name), grid.0 as u32, grid.1 as u32, 1, block, 1, 1, 0, self.main.0, p.as_mut_ptr(), null_mut()) };
         if e != 0 { eprintln!("launch of {name} failed, grid {grid:?}"); }
         ck(e);
-        // profiling waits for every kernel, so it slows everything down and includes about 5 us of launch time
-        if let (Some(p), Some(t0)) = (&self.prof, t0) {
-            self.sync(self.main);
+        if let Some(t0) = t0 {
             let dims: Vec<String> = if name.starts_with("mm_") { args[4..6].iter().map(|a| if let Arg::I(v) = a { v.to_string() } else { String::new() }).collect() } else { vec![] };
-            let mut p = p.borrow_mut();
-            let e = p.entry(format!("{name} {}", dims.join("x"))).or_default();
-            e.0 += 1;
-            e.1 += t0.elapsed().as_secs_f64();
+            self.log(format!("{name} {}", dims.join("x")), t0);
         }
+    }
+    /// Profiling waits for every kernel: it slows everything down and includes about 5 us of launch time per call.
+    fn log(&self, name: String, t0: std::time::Instant) {
+        self.sync(self.main);
+        let mut p = self.prof.as_ref().unwrap().borrow_mut();
+        let e = p.entry(name).or_default();
+        e.0 += 1;
+        e.1 += t0.elapsed().as_secs_f64();
     }
     /// y[n][m] = alpha * x[n][k] . w[m][k]^T with f16 inputs; the result is f32.
     #[allow(clippy::too_many_arguments)]
@@ -152,7 +155,9 @@ impl Gpu {
     /// Column-major C(m,n) = alpha * op(A) * B(k,n).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_ex(&self, ta: bool, a: Ptr, lda: usize, b: Ptr, ldb: usize, c: Ptr, ldc: usize, m: usize, n: usize, k: usize, alpha: f32) {
+        let t0 = self.prof.as_ref().map(|_| { self.sync(self.main); std::time::Instant::now() });
         let e = unsafe { cublasGemmEx(self.blas, ta as i32, 0, m as i32, n as i32, k as i32, &alpha, a, 2, lda as i32, b, 2, ldb as i32, &0.0, c, 0, ldc as i32, 77, -1) };
         assert!(e == 0, "cublasGemmEx failed with status {e}");
+        if let Some(t0) = t0 { self.log(format!("gemm {k}x{m}"), t0) }
     }
 }

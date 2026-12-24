@@ -181,13 +181,14 @@ fn load_experts(g: &Gguf, gpu: &Gpu) -> Result<*mut u8> {
         })).collect();
         // Pinning may migrate pages, and for one 17 GB block Linux would need as much memory again: go layer by layer,
         // before the data is there. Every expert lies within one registration, as DMA requires.
-        let (layer, mut pinned) = (256 * EXPERT, true);
+        let (layer, mut pinned, t0) = (256 * EXPERT, true, Instant::now());
         for l in 0..LAYERS {
             let p = (base + l * layer) as *mut u8;
             unsafe { libc::madvise(p as _, layer, libc::MADV_POPULATE_WRITE) };
             pinned = pinned && gpu.register(p, layer);
             ready.store(l + 1, Release);
         }
+        if std::env::var("RUXI_PROF").is_ok() { eprintln!("memory ready after {:.1} s", t0.elapsed().as_secs_f32()) }
         if !pinned { eprintln!("warning: the experts could not be pinned, uploads will be slower") }
         for h in hs { h.join().unwrap()? }
         anyhow::Ok(())
