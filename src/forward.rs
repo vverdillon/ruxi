@@ -212,7 +212,7 @@ impl Engine {
     /// Adds the block output to the residual, then normalises it for the next mixer (gamma = 0: not needed).
     fn combine(&self, s: &Scratch, t: usize, add: Ptr, cpu: bool, inj: Ptr, gamma: Ptr) {
         let g = &self.gpu;
-        let host = if !cpu { 0 } else if t <= SMALL { self.h_out.dev() } else { g.upload(g.main, s.out2, &self.h_out[..t * D]); s.out2 };
+        let host = if cpu { g.upload(g.main, s.out2, &self.h_out[..t * D]); s.out2 } else { 0 };
         g.run("hc_norm", (t * 4, 1), 256, args![s.res, add, host, inj, 260, gamma, s.xn, (gamma != 0) as i32]);
     }
     /// Draft layer on tokens that start at cell c0. `hs` holds the trunk residuals: token i is paired with the residual

@@ -64,15 +64,14 @@ macro_rules! args { ($($e:expr),* $(,)?) => { &[$($crate::cuda::Arg::from($e)),*
 
 // The driver API is thread-safe; the function table is only used by the engine thread.
 unsafe impl Sync for Gpu {}
-pub struct Gpu { ctx: H, module: H, blas: H, pub main: Stream, pub copy: Stream, funcs: RefCell<HashMap<&'static str, H>> }
+pub struct Gpu { ctx: H, module: H, blas: H, pub main: Stream, pub copy: Stream, funcs: RefCell<HashMap<&'static str, H>>, pub prof: Option<RefCell<HashMap<String, (u32, f64)>>> }
 
-/// Page-locked host memory, also readable by kernels at the same address.
+/// Page-locked host memory.
 pub struct Pinned<T> { p: *mut T, n: usize }
 unsafe impl<T> Send for Pinned<T> {}
 unsafe impl<T> Sync for Pinned<T> {}
 impl<T> std::ops::Deref for Pinned<T> { type Target = [T]; fn deref(&self) -> &[T] { unsafe { std::slice::from_raw_parts(self.p, self.n) } } }
 impl<T> std::ops::DerefMut for Pinned<T> { fn deref_mut(&mut self) -> &mut [T] { unsafe { std::slice::from_raw_parts_mut(self.p, self.n) } } }
-impl<T> Pinned<T> { pub fn dev(&self) -> Ptr { self.p as Ptr } }
 
 impl Gpu {
     pub fn new() -> Result<Gpu> {
@@ -90,7 +89,7 @@ impl Gpu {
             ck(cuStreamCreate(&mut b, 1));
             ck(cublasCreate_v2(&mut blas));
             ck(cublasSetStream_v2(blas, a));
-            Ok(Gpu { ctx, module, blas, main: Stream(a), copy: Stream(b), funcs: Default::default() })
+            Ok(Gpu { ctx, module, blas, main: Stream(a), copy: Stream(b), funcs: Default::default(), prof: std::env::var("RUXI_PROF").is_ok().then(Default::default) })
         }
     }
     /// Must run on each thread that uses the GPU.
@@ -99,7 +98,7 @@ impl Gpu {
     pub fn alloc(&self, n: usize) -> Ptr { let mut p = 0; ck(unsafe { cuMemAlloc_v2(&mut p, n.max(1)) }); p }
     pub fn pinned<T: Copy>(&self, n: usize) -> Pinned<T> {
         let mut p = null_mut();
-        ck(unsafe { cuMemHostAlloc(&mut p, (n * size_of::<T>()).max(1), 2) });
+        ck(unsafe { cuMemHostAlloc(&mut p, (n * size_of::<T>()).max(1), 0) });
         unsafe { std::ptr::write_bytes(p as *mut u8, 0, n * size_of::<T>()) };
         Pinned { p: p as *mut T, n }
     }
@@ -131,9 +130,19 @@ impl Gpu {
         for (i, a) in args.iter().enumerate() {
             p[i] = match a { Arg::P(v) | Arg::L(v) => v as *const _ as _, Arg::I(v) => v as *const _ as _, Arg::F(v) => v as *const _ as _ };
         }
+        let t0 = self.prof.as_ref().map(|_| { self.sync(self.main); std::time::Instant::now() });
         let e = unsafe { cuLaunchKernel(self.func(name), grid.0 as u32, grid.1 as u32, 1, block, 1, 1, 0, self.main.0, p.as_mut_ptr(), null_mut()) };
         if e != 0 { eprintln!("launch of {name} failed, grid {grid:?}"); }
         ck(e);
+        // profiling waits for every kernel, so it slows everything down and includes about 5 us of launch time
+        if let (Some(p), Some(t0)) = (&self.prof, t0) {
+            self.sync(self.main);
+            let dims: Vec<String> = if name.starts_with("mm_") { args[4..6].iter().map(|a| if let Arg::I(v) = a { v.to_string() } else { String::new() }).collect() } else { vec![] };
+            let mut p = p.borrow_mut();
+            let e = p.entry(format!("{name} {}", dims.join("x"))).or_default();
+            e.0 += 1;
+            e.1 += t0.elapsed().as_secs_f64();
+        }
     }
     /// y[n][m] = alpha * x[n][k] . w[m][k]^T with f16 inputs; the result is f32.
     #[allow(clippy::too_many_arguments)]

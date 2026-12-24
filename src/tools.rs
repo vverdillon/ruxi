@@ -31,8 +31,9 @@ pub fn bench(o: Opts) -> Result<()> {
     for (name, text, n) in [
         ("code", "Write a Rust function that parses a CSV line with quotes, with tests. Be complete.".to_string(), 400),
         ("french", "Explique en détail le fonctionnement d'un cache processeur, en français.".to_string(), 400),
-        ("long", format!("Summarise what this file does:\n{}", src.chars().take(40000).collect::<String>()), 200),
+        ("long", format!("Summarise what this file does:\n{}", src.chars().take(30000).collect::<String>()), 200),
     ] {
+        if std::env::var("RUXI_ONLY").is_ok_and(|x| x != name) { continue }
         let req = serde_json::json!({"messages": [{"role": "user", "content": text}]});
         let p = chat::render(&req, &m.tk, &m.ids, &Default::default(), &mut |_| unreachable!())?;
         let toks = place(&p, &mut |_| unreachable!())?;
@@ -43,6 +44,11 @@ pub fn bench(o: Opts) -> Result<()> {
             let s = e.stats;
             println!("{name:7} T={temp} prompt {:5} tok {:6.0} tok/s | {:3} tok {:5.1} tok/s | {:.2} tok/round, accept {:.0}% | per round: cpu {:.1} ms, gpu wait {:.1} ms, ple {:.2} ms | experts gpu {} cpu {} up {}", r.prompt, r.prompt as f64 / r.prompt_s, r.new, r.new as f64 / r.new_s, r.new as f64 / r.rounds.max(1) as f64, 100.0 * r.accepted as f64 / r.drafted.max(1) as f64, s.t_cpu * 1e3 / r.rounds as f64, s.t_wait * 1e3 / r.rounds as f64, s.t_ple * 1e3 / r.rounds as f64, s.hit, s.cpu, s.up);
         }
+    }
+    if let Some(p) = &e.gpu.prof {
+        let mut v: Vec<_> = p.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+        for (k, (n, t)) in v.iter().take(40) { println!("{k:28} {n:7} calls {:8.1} ms {:7.1} us each", t * 1e3, t * 1e6 / *n as f64) }
     }
     e.save_scores(&scores);
     Ok(())

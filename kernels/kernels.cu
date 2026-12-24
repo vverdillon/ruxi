@@ -13,64 +13,41 @@ DEV float wsum(float v) { for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u,
 DEV float bf(uint16_t v) { return __uint_as_float((u32)v << 16); }
 
 // ---------------------------------------------------------------- weight formats
-// Each format yields the 8 weights [i, i+8) of a row; `d` points at the data, `s` at the f16 scales.
+// get() returns weights [j, j+4) of a row. In the products below, lane l of a warp reads elements 128*i + 4*l at
+// step i: the 32 lanes then cover one contiguous run of weights and of x, which the L1 cache serves in a few lines.
+// (Giving each lane its own block of 32 weights touched 32 lines per load and was 4 times slower.)
+DEV float4 bytes4(u32 w) { return make_float4((float)(int8_t)w, (float)(int8_t)(w >> 8), (float)(int8_t)(w >> 16), (float)((int)w >> 24)); }
+DEV float4 nib4(u32 q) { return make_float4((float)(q & 255), (float)((q >> 8) & 255), (float)((q >> 16) & 255), (float)(q >> 24)); }
 struct Q8 { // int8 rows, one f16 scale per 32
-    static const int U = 32;
-    template <int G> DEV void acc(const void* d, const void* s, int nin, int row, int c, const float* x, int ldx, float* a) {
-        const int2* p = (const int2*)((const char*)d + (size_t)row * nin + c * 32);
-        float sc = __half2float(((const __half*)s)[(size_t)row * (nin / 32) + c]);
-        float t[G]; for (int g = 0; g < G; g++) t[g] = 0;
-        int4 w0 = *(const int4*)p, w1 = *(const int4*)(p + 2);
-        int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-        for (int i = 0; i < 8; i++) {
-            float f0 = (float)(int8_t)(w[i]), f1 = (float)(int8_t)(w[i] >> 8), f2 = (float)(int8_t)(w[i] >> 16), f3 = (float)(w[i] >> 24);
-            for (int g = 0; g < G; g++) { float4 v = *(const float4*)(x + g * ldx + c * 32 + i * 4); t[g] += f0 * v.x + f1 * v.y + f2 * v.z + f3 * v.w; }
-        }
-        for (int g = 0; g < G; g++) a[g] += t[g] * sc;
+    DEV float4 get(const void* d, const void* s, int nin, int row, int j) {
+        size_t o = (size_t)row * nin + j; float c = __half2float(((const __half*)s)[o >> 5]);
+        float4 v = bytes4(*(const u32*)((const char*)d + o)); v.x *= c; v.y *= c; v.z *= c; v.w *= c; return v;
     }
 };
-struct Q4 { // Q4_0 split into nibbles (16 bytes per 32 weights) and f16 scales
-    static const int U = 32;
-    template <int G> DEV void acc(const void* d, const void* s, int nin, int row, int c, const float* x, int ldx, float* a) {
-        int4 w0 = *(const int4*)((const char*)d + (size_t)row * (nin / 2) + c * 16);
-        float sc = __half2float(((const __half*)s)[(size_t)row * (nin / 32) + c]);
-        int w[4] = {w0.x, w0.y, w0.z, w0.w};
-        float t[G]; for (int g = 0; g < G; g++) t[g] = 0;
-        for (int hi = 0; hi < 2; hi++) for (int i = 0; i < 4; i++) {
-            u32 q = ((u32)w[i] >> (4 * hi)) & 0x0f0f0f0fu;
-            float f0 = (float)(int)(q & 255) - 8, f1 = (float)(int)((q >> 8) & 255) - 8, f2 = (float)(int)((q >> 16) & 255) - 8, f3 = (float)(int)(q >> 24) - 8;
-            for (int g = 0; g < G; g++) { float4 v = *(const float4*)(x + g * ldx + c * 32 + hi * 16 + i * 4); t[g] += f0 * v.x + f1 * v.y + f2 * v.z + f3 * v.w; }
-        }
-        for (int g = 0; g < G; g++) a[g] += t[g] * sc;
-    }
-};
+DEV float4 q40(const void* d, const void* s, size_t o) { // Q4_0 split into nibbles (16 bytes per 32 weights) and f16 scales
+    size_t b = o >> 5; int k = o & 31; float c = __half2float(((const __half*)s)[b]);
+    float4 v = nib4((*(const u32*)((const char*)d + b * 16 + (k & 15)) >> (k >> 4) * 4) & 0x0f0f0f0fu);
+    v.x = (v.x - 8) * c; v.y = (v.y - 8) * c; v.z = (v.z - 8) * c; v.w = (v.w - 8) * c; return v;
+}
+struct Q4 { DEV float4 get(const void* d, const void* s, int nin, int row, int j) { return q40(d, s, (size_t)row * nin + j); } };
 struct B16 {
-    static const int U = 8;
-    template <int G> DEV void acc(const void* d, const void*, int nin, int row, int c, const float* x, int ldx, float* a) {
-        int4 w0 = *(const int4*)((const uint16_t*)d + (size_t)row * nin + c * 8);
-        u32 w[4] = {(u32)w0.x, (u32)w0.y, (u32)w0.z, (u32)w0.w};
-        for (int g = 0; g < G; g++) {
-            float4 v0 = *(const float4*)(x + g * ldx + c * 8), v1 = *(const float4*)(x + g * ldx + c * 8 + 4);
-            a[g] += __uint_as_float(w[0] << 16) * v0.x + __uint_as_float(w[0] & 0xffff0000u) * v0.y + __uint_as_float(w[1] << 16) * v0.z + __uint_as_float(w[1] & 0xffff0000u) * v0.w
-                  + __uint_as_float(w[2] << 16) * v1.x + __uint_as_float(w[2] & 0xffff0000u) * v1.y + __uint_as_float(w[3] << 16) * v1.z + __uint_as_float(w[3] & 0xffff0000u) * v1.w;
-        }
+    DEV float4 get(const void* d, const void*, int nin, int row, int j) {
+        uint2 w = *(const uint2*)((const uint16_t*)d + (size_t)row * nin + j);
+        return make_float4(__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u), __uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u));
     }
 };
-struct F32 {
-    static const int U = 4;
-    template <int G> DEV void acc(const void* d, const void*, int nin, int row, int c, const float* x, int ldx, float* a) {
-        float4 w = *(const float4*)((const float*)d + (size_t)row * nin + c * 4);
-        for (int g = 0; g < G; g++) { float4 v = *(const float4*)(x + g * ldx + c * 4); a[g] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
-    }
-};
+struct F32 { DEV float4 get(const void* d, const void*, int nin, int row, int j) { return *(const float4*)((const float*)d + (size_t)row * nin + j); } };
 
 // y[g][row] = mul * W[row] . x[g], one warp per row, G tokens share one pass over the weights.
-// Rows below nsilu go through SiLU. Q8 rows of 256 use 8 lanes only, which is fine: they are latency bound.
+// Rows below nsilu go through SiLU.
 template <class W, int G> DEV void mm_body(const void* d, const void* s, const float* x, float* y, int nin, int nout, int ldx, int ldy, float mul, int nsilu) {
     int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (row >= nout) return;
     float a[G]; for (int g = 0; g < G; g++) a[g] = 0;
-    for (int c = lane; c < nin / W::U; c += 32) W::template acc<G>(d, s, nin, row, c, x, ldx, a);
+    for (int j = lane * 4; j < nin; j += 128) {
+        float4 w = W::get(d, s, nin, row, j);
+        for (int g = 0; g < G; g++) { float4 v = *(const float4*)(x + g * ldx + j); a[g] += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
+    }
     for (int g = 0; g < G; g++) {
         float v = wsum(a[g]) * mul;
         if (lane == 0) y[g * ldy + row] = row < nsilu ? silu(v) : v;
@@ -387,45 +364,41 @@ K qsa_out(const float* lg, const int* sel, const u64* tab, int layer, int cell0,
 }
 
 // ---------------------------------------------------------------- experts
-struct Q4K { // ggml Q4_K superblocks of 256 weights in 144 bytes; one lane handles 64 weights
-    DEV float dot64(const void* base, int nin, int row, int c, const float* x) {
-        const uint4* sb = (const uint4*)((const char*)base + ((size_t)row * (nin / 256) + c / 4) * 144);
-        uint4 hd = sb[0]; int j = c % 4;
-        u32 u0 = hd.y, u1 = hd.z, u2 = hd.w;
-        u32 sc = j < 2 ? u0 & 0x3f3f3f3f : (u2 & 0x0f0f0f0f) | (((u0 >> 6) & 0x03030303) << 4);
-        u32 mn = j < 2 ? u1 & 0x3f3f3f3f : ((u2 >> 4) & 0x0f0f0f0f) | (((u1 >> 6) & 0x03030303) << 4);
-        int sh = (j & 1) * 16; float d = __half2float(*(__half*)&hd.x), dm = __half2float(((__half*)&hd.x)[1]);
-        uint4 a = sb[1 + j * 2], b = sb[2 + j * 2]; u32 w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}; float r = 0;
-        for (int hi = 0; hi < 2; hi++) {
-            float s = d * ((sc >> (sh + 8 * hi)) & 255), m = dm * ((mn >> (sh + 8 * hi)) & 255), t = 0, xs = 0;
-            for (int i = 0; i < 8; i++) {
-                u32 q = (w[i] >> (4 * hi)) & 0x0f0f0f0f; float4 v = *(const float4*)(x + c * 64 + hi * 32 + i * 4);
-                t += (float)(q & 255) * v.x + (float)((q >> 8) & 255) * v.y + (float)((q >> 16) & 255) * v.z + (float)(q >> 24) * v.w; xs += v.x + v.y + v.z + v.w;
-            }
-            r += t * s - xs * m;
-        }
-        return r;
+struct Q4K { // ggml Q4_K superblocks: 256 weights in 144 bytes
+    DEV float4 get(const void* base, int nin, int row, int j) {
+        const char* sb = (const char*)base + ((size_t)row * (nin / 256) + j / 256) * 144;
+        uint4 hd = *(const uint4*)sb; int k = j & 255, b = k >> 5, sh = (b & 3) * 8;
+        u32 sc = b < 4 ? hd.y & 0x3f3f3f3f : (hd.w & 0x0f0f0f0f) | (((hd.y >> 6) & 0x03030303) << 4);
+        u32 mn = b < 4 ? hd.z & 0x3f3f3f3f : ((hd.w >> 4) & 0x0f0f0f0f) | (((hd.z >> 6) & 0x03030303) << 4);
+        float d = __half2float(*(__half*)&hd.x) * ((sc >> sh) & 255), m = __half2float(((__half*)&hd.x)[1]) * ((mn >> sh) & 255);
+        float4 v = nib4((*(const u32*)(sb + 16 + (k >> 6) * 32 + (k & 31)) >> (b & 1) * 4) & 0x0f0f0f0fu);
+        v.x = v.x * d - m; v.y = v.y * d - m; v.z = v.z * d - m; v.w = v.w * d - m; return v;
     }
 };
-struct Q40 { // ggml Q4_0 blocks repacked per matrix: nibbles, then f16 scales
-    DEV float dot64(const void* base, int nin, int row, int c, const float* x) {
-        float r = 0; const char* sc = (const char*)base + 524288; // 2048*512/2 bytes of nibbles
-        for (int k = 0; k < 2; k++) { float a = 0; Q4::template acc<1>(base, sc, nin, row, c * 2 + k, x, 0, &a); r += a; }
-        return r;
-    }
+struct Q40 { // ggml Q4_0 repacked per matrix: 2048*512/2 bytes of nibbles, then f16 scales
+    DEV float4 get(const void* base, int nin, int row, int j) { return q40(base, (const char*)base + 524288, (size_t)row * nin + j); }
 };
 struct Job { u64 w; int tok; float p; };
 template <class W> DEV void gu_body(const Job* jobs, const float* x, float* h, size_t msz) {
     Job jb = jobs[blockIdx.y]; int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; x += (size_t)jb.tok * 2048;
-    float g = wsum(W::dot64((const char*)jb.w, 2048, row, lane, x)), u = wsum(W::dot64((const char*)jb.w + msz, 2048, row, lane, x));
+    float g = 0, u = 0;
+    for (int j = lane * 4; j < 2048; j += 128) {
+        float4 v = *(const float4*)(x + j), a = W::get((const char*)jb.w, 2048, row, j), b = W::get((const char*)jb.w + msz, 2048, row, j);
+        g += a.x * v.x + a.y * v.y + a.z * v.z + a.w * v.w; u += b.x * v.x + b.y * v.y + b.z * v.z + b.w * v.w;
+    }
+    g = wsum(g); u = wsum(u);
     if (lane == 0) h[blockIdx.y * 512 + row] = silu(g) * u;
 }
 // out[tok][row] = sum of p * down . h over the jobs of the token (jobs are sorted by token, off has T+1 entries)
 template <class W> DEV void down_body(const Job* jobs, const int* off, const float* h, float* out, size_t msz) {
-    int t = blockIdx.y, r = blockIdx.x * 32 + threadIdx.x / 8, c = threadIdx.x % 8; float a = 0;
-    for (int j = off[t]; j < off[t + 1]; j++) a += jobs[j].p * W::dot64((const char*)jobs[j].w + 2 * msz, 512, r, c, h + j * 512);
-    for (int o = 4; o; o >>= 1) a += __shfl_xor_sync(~0u, a, o);
-    if (c == 0) out[(size_t)t * 2048 + r] += a;
+    int t = blockIdx.y, r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32; float a = 0;
+    for (int j = off[t]; j < off[t + 1]; j++) {
+        Job jb = jobs[j]; float q = 0;
+        for (int c = lane * 4; c < 512; c += 128) { float4 v = *(const float4*)(h + j * 512 + c), w = W::get((const char*)jb.w + 2 * msz, 512, r, c); q += w.x * v.x + w.y * v.y + w.z * v.z + w.w * v.w; }
+        a += q * jb.p;
+    }
+    a = wsum(a);
+    if (lane == 0) out[(size_t)t * 2048 + r] += a;
 }
 K moe_gu_k(const Job* j, const float* x, float* h) { gu_body<Q4K>(j, x, h, 589824); }
 K moe_gu_0(const Job* j, const float* x, float* h) { gu_body<Q40>(j, x, h, 589824); }

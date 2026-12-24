@@ -405,7 +405,7 @@ impl Engine {
             let d = s.rows;
             g.upload(g.main, d, &self.h_rows[..256 + 16]);
             g.run(if draft { "moe_gu_0" } else { "moe_gu_k" }, (64, n), 256, args![d, s.mixed, s.xn]);
-            g.run(if draft { "moe_down_0" } else { "moe_down_k" }, (64, t), 256, args![d, d + 1024, s.xn, s.out]);
+            g.run(if draft { "moe_down_0" } else { "moe_down_k" }, (256, t), 256, args![d, d + 1024, s.xn, s.out]);
         }
         if draft { return false }
         self.stats.hit += n as u64;
