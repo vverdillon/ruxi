@@ -1,0 +1,19 @@
+[package]
+name = "ruxi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal"] }
+unicode-general-category = "1"
+
+[profile.release]
+debug = 1
+panic = "abort"
