@@ -62,6 +62,8 @@ impl From<f32> for Arg { fn from(v: f32) -> Self { Arg::F(v) } }
 #[macro_export]
 macro_rules! args { ($($e:expr),* $(,)?) => { &[$($crate::cuda::Arg::from($e)),*] } }
 
+// The driver API is thread-safe; the function table is only used by the engine thread.
+unsafe impl Sync for Gpu {}
 pub struct Gpu { ctx: H, module: H, blas: H, pub main: Stream, pub copy: Stream, funcs: RefCell<HashMap<&'static str, H>> }
 
 /// Page-locked host memory, also readable by kernels at the same address.

@@ -142,7 +142,8 @@ fn load_layer(ld: &mut Loader, g: &Gguf, l: usize, kv: Option<usize>, ctx: usize
 }
 
 /// Reads all experts with direct I/O into huge pages, laid out [layer][expert][gate, up, down].
-fn load_experts(g: &Gguf) -> Result<*mut u8> {
+fn load_experts(g: &Gguf, gpu: &Gpu) -> Result<*mut u8> {
+    use std::sync::atomic::{AtomicUsize, Ordering::*};
     let n = LAYERS * 256 * EXPERT;
     let base = unsafe { libc::mmap(std::ptr::null_mut(), n + (2 << 20), 3, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
     ensure!(base != libc::MAP_FAILED, "cannot reserve {} GB for the experts", n >> 30);
@@ -154,7 +155,8 @@ fn load_experts(g: &Gguf) -> Result<*mut u8> {
         ensure!(t.ty == gguf::Q4_K && t.bytes() == 256 * MAT, "experts must be Q4_K");
         for e in (0..256).step_by(16) { parts.push((t.clone(), t.off + (e * MAT) as u64, base + (l * 256 + e) * EXPERT + m * MAT)) }
     } }
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (next, ready) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    gpu.bind();
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..12).map(|_| s.spawn(|| -> Result<()> {
             use std::os::{fd::AsRawFd, unix::fs::{FileExt, OpenOptionsExt}};
@@ -164,7 +166,9 @@ fn load_experts(g: &Gguf) -> Result<*mut u8> {
             let buf = &mut raw[al..al + len + 2 * 4096];
             let mut open: std::collections::HashMap<i32, Option<std::fs::File>> = Default::default();
             loop {
-                let Some((t, off, dst)) = parts.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return Ok(()) };
+                let i = next.fetch_add(1, Relaxed);
+                let Some((t, off, dst)) = parts.get(i) else { return Ok(()) };
+                while ready.load(Acquire) <= i / 48 { std::thread::sleep(std::time::Duration::from_millis(1)) }
                 let fd = t.file.as_raw_fd();
                 // direct I/O keeps the page cache free for the n-gram table
                 let f = open.entry(fd).or_insert_with(|| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(format!("/proc/self/fd/{fd}")).ok());
@@ -175,6 +179,16 @@ fn load_experts(g: &Gguf) -> Result<*mut u8> {
                 for e in 0..16 { unsafe { std::ptr::copy_nonoverlapping(buf[skip + e * MAT..].as_ptr(), (*dst + e * EXPERT) as *mut u8, MAT) } }
             }
         })).collect();
+        // Pinning may migrate pages, and for one 17 GB block Linux would need as much memory again: go layer by layer,
+        // before the data is there. Every expert lies within one registration, as DMA requires.
+        let (layer, mut pinned) = (256 * EXPERT, true);
+        for l in 0..LAYERS {
+            let p = (base + l * layer) as *mut u8;
+            unsafe { libc::madvise(p as _, layer, libc::MADV_POPULATE_WRITE) };
+            pinned = pinned && gpu.register(p, layer);
+            ready.store(l + 1, Release);
+        }
+        if !pinned { eprintln!("warning: the experts could not be pinned, uploads will be slower") }
         for h in hs { h.join().unwrap()? }
         anyhow::Ok(())
     })?;
@@ -193,7 +207,7 @@ impl Engine {
         let gpu = Gpu::new()?;
         let ctx = cfg.ctx;
         let experts = std::thread::scope(|s| -> Result<_> {
-            let h = s.spawn(|| load_experts(g).map(|p| p as usize));
+            let h = s.spawn(|| load_experts(g, &gpu).map(|p| p as usize));
             let mut ld = Loader { gpu: &gpu, cur: 0, left: 0 };
             let layers = (0..LAYERS).map(|l| load_layer(&mut ld, g, l, (l % 4 == 3).then_some(l / 4), ctx)).collect::<Result<Vec<_>>>()?;
             let two = |ld: &mut Loader| [ld.zeros((9 + SMALL) * HC), ld.zeros((9 + SMALL) * HC)];
@@ -222,7 +236,6 @@ impl Engine {
         })?;
         let (experts, layers, ple, head, out, mtp, small, logits, hprev, kv_tab) = experts;
         let t1 = t0.elapsed();
-        if !gpu.register(experts, LAYERS * 256 * EXPERT) { eprintln!("warning: the experts could not be pinned, uploads will be slower") }
 
         // cuBLAS loads its kernels lazily: do it before measuring what is left
         gpu.zero(logits, 4 << 20);
